@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MatchCanvas · High-Fi Design &amp; Review Studio</title>
+  <link rel="stylesheet" href="/match/match-tokens.css">
+  <link rel="stylesheet" href="/canvas.css">
+</head>
+<body data-surface="cream">
+  <!-- Infinite Dotted-Grid Canvas Viewport -->
+  <div id="viewport" class="mc-viewport" tabindex="0">
+    <div id="grid-bg" class="mc-grid-bg"></div>
+    <div id="stage" class="mc-stage"></div>
+    <div id="zoom-box" class="mc-zoom-box" hidden></div>
+    <div id="pick-highlight" class="mc-pick-highlight" hidden>
+      <span id="pick-label" class="mc-pick-label"></span>
+    </div>
+  </div>
+
+  <!-- Top-Left Floating Pill: Brand + Tools + Filter -->
+  <header class="mc-pill mc-top-left">
+    <div class="mc-brand">
+      <span id="live-dot" class="mc-live-dot" title="Connected"></span>
+      <span class="mc-brand-name">MatchCanvas</span>
+    </div>
+
+    <div class="mc-divider"></div>
+
+    <div class="mc-tool-group" role="toolbar" aria-label="Canvas tools">
+      <button type="button" class="mc-icon-btn active" data-tool="interact" title="Interact with screens (V)">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5l9.5 6.2-4.2 1.1-1.9 4.2z"/></svg>
+        <span>Interact</span>
+      </button>
+      <button type="button" class="mc-icon-btn" data-tool="comment" title="Pin or drag box comment (C)">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.5a6 6 0 0 1 6 6c0 3.3-2.7 6-6 6H3.5l1.6-2.4A5.9 5.9 0 0 1 3 8.5a6 6 0 0 1 6-6z"/></svg>
+        <span>Comment</span>
+      </button>
+      <button type="button" class="mc-icon-btn" data-tool="draw" title="Freehand ink annotation (D)">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 3.2l2 2-8.2 8.2-3 .8.8-3z"/></svg>
+        <span>Draw</span>
+      </button>
+      <button type="button" class="mc-icon-btn" data-tool="pick" title="Pick semantic Match element (E)">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="13" height="13" rx="2.5" stroke-dasharray="3 2"/><circle cx="9" cy="9" r="2.2"/></svg>
+        <span>Pick</span>
+      </button>
+    </div>
+
+    <div class="mc-divider"></div>
+
+    <div class="mc-seg" role="tablist" aria-label="Filter artboards">
+      <button type="button" class="mc-seg-btn active" data-section="all">All</button>
+      <button type="button" class="mc-seg-btn" data-section="screens">Screens</button>
+      <button type="button" class="mc-seg-btn" data-section="fragments">Fragments</button>
+    </div>
+
+    <div class="mc-search-wrap">
+      <svg class="mc-search-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+      <input id="search" type="search" placeholder="Filter… (⌘K)" autocomplete="off" spellcheck="false">
+    </div>
+  </header>
+
+  <!-- Top-Right Floating Pill: Global Preview Controls & Drawers -->
+  <div class="mc-pill mc-top-right">
+    <select id="ctrl-platform" title="Target platform style">
+      <option value="ios">iOS</option>
+      <option value="android">Android</option>
+      <option value="both">iOS + Android</option>
+    </select>
+    <select id="ctrl-theme" title="Match palette">
+      <option value="light">Light</option>
+      <option value="dark">Dark</option>
+      <option value="cockpit">Cockpit</option>
+    </select>
+    <select id="ctrl-locale" title="Locale"></select>
+    <select id="ctrl-width" title="Device size &amp; form factor">
+      <option value="phone-sm">Phone SE · 320×693</option>
+      <option value="phone" selected>Phone · 390×844</option>
+      <option value="phone-lg">Phone Max · 430×932</option>
+      <option value="foldable">Foldable Unfolded · 674×841</option>
+      <option value="ipad-portrait">iPad Portrait · 768×1024</option>
+      <option value="ipad-landscape">iPad Landscape · 1024×768</option>
+    </select>
+
+    <label class="mc-toggle" title="Large accessibility dynamic type">
+      <input id="ctrl-big" type="checkbox">
+      <span>Big</span>
+    </label>
+    <label class="mc-toggle" title="Use parity DevSlot boxes instead of rich previews">
+      <input id="ctrl-parity" type="checkbox">
+      <span>Parity</span>
+    </label>
+
+    <div class="mc-divider"></div>
+
+    <button id="btn-surface" type="button" class="mc-chip-btn" title="Toggle canvas surface (Cream / Dark)">
+      <span class="mc-swatch"></span>
+    </button>
+
+    <button id="btn-comments" type="button" class="mc-chip-btn active" title="Toggle comments panel">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2a5.5 5.5 0 0 1 5.5 5.5c0 3-2.5 5.5-5.5 5.5H3l1.4-2.1A5.4 5.4 0 0 1 2.5 7.5 5.5 5.5 0 0 1 8 2z"/></svg>
+      <span id="open-comment-count" class="mc-badge">0</span>
+    </button>
+
+    <button id="btn-inspector" type="button" class="mc-chip-btn" title="Toggle Match inspector">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4.5L2 8l3 3.5M11 4.5L14 8l-3 3.5M9 3l-2 10" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+
+  <!-- Bottom-Left Status Pill -->
+  <div class="mc-pill mc-bottom-left">
+    <span id="status-project" class="mc-mono mc-strong">loading…</span>
+    <span class="mc-dot-sep">·</span>
+    <span id="status-text" class="mc-muted">initializing canvas</span>
+    <button id="btn-rebuild" type="button" class="mc-mini-btn" title="Rebuild Match JSX bundles">Rebuild</button>
+  </div>
+
+  <!-- Bottom-Right Zoom & Fit Pill -->
+  <div class="mc-pill mc-bottom-right">
+    <button id="zoom-out" type="button" class="mc-mini-btn" title="Zoom out (-)">−</button>
+    <button id="zoom-reset" type="button" class="mc-mini-btn mc-mono" title="Reset to 100% (⇧0)">100%</button>
+    <button id="zoom-in" type="button" class="mc-mini-btn" title="Zoom in (+)">+</button>
+    <div class="mc-divider"></div>
+    <button id="zoom-fit" type="button" class="mc-mini-btn" title="Fit all artboards (⇧1)">Fit</button>
+    <button id="zoom-focus" type="button" class="mc-mini-btn" title="Focus selected artboard (⇧2)">Focus</button>
+  </div>
+
+  <!-- Right-Hand Floating Studio Comments Drawer -->
+  <aside id="comments-drawer" class="mc-drawer">
+    <div class="mc-drawer-head">
+      <div class="mc-drawer-title">
+        <span>Comments</span>
+        <span id="drawer-count" class="mc-count-pill">0</span>
+      </div>
+      <div class="mc-seg mc-seg-sm">
+        <button type="button" class="mc-seg-btn active" data-cfilter="open">Open</button>
+        <button type="button" class="mc-seg-btn" data-cfilter="resolved">Resolved</button>
+        <button type="button" class="mc-seg-btn" data-cfilter="all">All</button>
+      </div>
+    </div>
+    <div class="mc-drawer-sub">
+      <span class="mc-muted">Click any pin or press <kbd>C</kbd>, <kbd>D</kbd>, or <kbd>E</kbd> on an artboard</span>
+      <button id="btn-copy-mcp" type="button" class="mc-link-btn" title="Copy open comments formatted for coding agent">Copy brief</button>
+    </div>
+    <div id="comments-list" class="mc-comments-list"></div>
+  </aside>
+
+  <!-- Right-Hand Match Inspector Drawer (Optional) -->
+  <aside id="inspector-drawer" class="mc-drawer mc-inspector" hidden>
+    <div class="mc-drawer-head">
+      <div class="mc-drawer-title">
+        <span id="insp-title" class="mc-mono">No artboard selected</span>
+      </div>
+      <button id="insp-close" type="button" class="mc-mini-btn">✕</button>
+    </div>
+    <div class="mc-insp-tabs">
+      <button type="button" class="active" data-itab="facts">Facts</button>
+      <button type="button" data-itab="taps">Taps</button>
+      <button type="button" data-itab="cmds">Cmds <span id="insp-cmd-count" class="mc-count-pill">0</span></button>
+      <button type="button" data-itab="tree">Wire JSON</button>
+    </div>
+    <section class="mc-insp-pane active" data-ipane="facts">
+      <textarea id="insp-facts" spellcheck="false"></textarea>
+      <div class="mc-insp-actions">
+        <button id="insp-apply" type="button" class="mc-primary-btn">Apply facts</button>
+        <button id="insp-save" type="button" class="mc-secondary-btn">Save to fixture</button>
+        <button id="insp-reset" type="button" class="mc-secondary-btn">Reset</button>
+      </div>
+    </section>
+    <section class="mc-insp-pane" data-ipane="taps">
+      <div class="mc-insp-label">Available actions</div>
+      <div id="insp-taps" class="mc-tap-chips"></div>
+      <div class="mc-insp-label">Session tap history</div>
+      <pre id="insp-tap-log" class="mc-code-pre"></pre>
+    </section>
+    <section class="mc-insp-pane" data-ipane="cmds">
+      <div id="insp-cmds" class="mc-cmd-list"></div>
+    </section>
+    <section class="mc-insp-pane" data-ipane="tree">
+      <div class="mc-insp-actions" style="margin-bottom:8px">
+        <button id="insp-copy-tree" type="button" class="mc-secondary-btn">Copy Wire JSON</button>
+      </div>
+      <pre id="insp-tree" class="mc-code-pre"></pre>
+    </section>
+  </aside>
+
+  <!-- Floating Studio Comment Composer -->
+  <div id="composer" class="mc-composer" role="dialog" aria-label="Add comment" hidden>
+    <div class="mc-composer-head">
+      <span id="composer-target" class="mc-mono"></span>
+      <button id="composer-cancel" type="button" class="mc-mini-btn">✕</button>
+    </div>
+    <textarea id="composer-input" rows="3" placeholder="What should change here?"></textarea>
+    <div class="mc-composer-foot">
+      <span class="mc-muted">Enter keeps · Shift+Enter newline · Esc cancels</span>
+      <button id="composer-submit" type="button" class="mc-primary-btn">Keep</button>
+    </div>
+  </div>
+
+  <script type="module" src="/canvas.js"></script>
+</body>
+</html>

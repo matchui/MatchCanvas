@@ -1,0 +1,15 @@
+{
+  "name": "match-canvas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "High-fi multi-screen & fragment design canvas on the web for Match JSX projects, with studio-style commenting and MCP agent feedback.",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node src/server.mjs",
+    "start:bun": "bun src/server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

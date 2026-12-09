@@ -1,0 +1,550 @@
+#!/usr/bin/env node
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { loadProject } from './project.mjs'
+import { createCommentStore } from './comments.mjs'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const appRoot = path.resolve(here, '..')
+const uiDir = path.join(appRoot, 'ui')
+
+function parseArgs(argv) {
+  const opts = {
+    port: Number(process.env.PORT || 4190),
+    project: process.env.MATCH_PROJECT || path.resolve(appRoot, '..', 'onlyTrails'),
+    host: process.env.HOST || '127.0.0.1',
+  }
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if ((a === '--project' || a === '-p') && argv[i + 1]) opts.project = argv[++i]
+    else if (a === '--port' && argv[i + 1]) opts.port = Number(argv[++i])
+    else if (a === '--host' && argv[i + 1]) opts.host = argv[++i]
+  }
+  return opts
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+}
+
+const opts = parseArgs(process.argv.slice(2))
+const project = loadProject(opts.project)
+const commentStore = createCommentStore(path.join(project.projectRoot, '.match-canvas'))
+
+let handleSFSymbolRequest = null
+const sfModuleCandidates = [
+  ...(project.matchRoot ? [path.join(project.matchRoot, 'packages', 'dev', 'sf-symbols', 'sf-symbols.mjs')] : []),
+  path.resolve(project.webRendererDir, '..', 'sf-symbols', 'sf-symbols.mjs'),
+]
+for (const candidate of sfModuleCandidates) {
+  if (!fs.existsSync(candidate)) continue
+  try {
+    const mod = await import('file://' + candidate)
+    handleSFSymbolRequest = mod.handleSFSymbolRequest
+    break
+  } catch (e) {
+    console.warn(`SF Symbols helper failed to load: ${e.message || e}`)
+  }
+}
+
+const sseClients = new Set()
+function broadcast(ev) {
+  const payload = `data: ${JSON.stringify(ev)}\n\n`
+  for (const res of sseClients) {
+    try {
+      res.write(payload)
+    } catch {
+      sseClients.delete(res)
+    }
+  }
+}
+
+commentStore.subscribe((ev) => {
+  broadcast({ type: 'comment', event: ev, cursor: commentStore.headSeq() })
+})
+
+// ── File watchers for instant hot-reload ──────────────────────────────────
+function debounce(ms, fn) {
+  let timer = null
+  return (...args) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => fn(...args), ms)
+  }
+}
+
+function watchDir(dir, fn) {
+  if (!dir || !fs.existsSync(dir)) return
+  try {
+    fs.watch(dir, { recursive: true }, (_, file) => file && fn(String(file)))
+  } catch {
+    // Non-recursive fallback ignored
+  }
+}
+
+let rebuilding = false
+const triggerJsxRebuild = debounce(120, (changedFile) => {
+  if (rebuilding) return
+  rebuilding = true
+  broadcast({ type: 'building', file: changedFile })
+  const res = project.rebuildBundles()
+  rebuilding = false
+  broadcast({ type: 'bundles_rebuilt', ...res, file: changedFile })
+})
+
+watchDir(project.screensDir, (f) => {
+  if (/\.(tsx?|mjs)$/.test(f)) triggerJsxRebuild(f)
+})
+watchDir(project.fixturesDir, debounce(80, (f) => {
+  if (f.endsWith('.json')) broadcast({ type: 'fixture', screenId: f.replace(/\.json$/, '') })
+}))
+if (project.catalogPath) {
+  watchDir(path.dirname(project.catalogPath), debounce(120, (f) => {
+    if (f.endsWith('.json')) broadcast({ type: 'catalog', file: f })
+  }))
+}
+watchDir(uiDir, debounce(80, (f) => {
+  broadcast({ type: 'ui', file: f })
+}))
+watchDir(project.webRendererDir, debounce(80, (f) => {
+  broadcast({ type: 'ui', file: f })
+}))
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(data))
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => resolve(raw))
+    req.on('error', reject)
+  })
+}
+
+async function readJsonBody(req) {
+  const raw = await readBody(req)
+  return raw ? JSON.parse(raw) : {}
+}
+
+// ── Studio-Kit compatible MCP JSON-RPC handler (/mcp) ─────────────────────
+const MCP_TOOLS = [
+  {
+    name: 'list_screens',
+    description: 'List all Match JSX screens, multi-part fragments, and named component fragments in the active project.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'list_comments',
+    description: 'List review comments pinned on Match Canvas artboards (with exact screenId, caseName, view settings, node id/source, and coordinates).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['open', 'resolved', 'all'], default: 'open' },
+        screenId: { type: 'string' },
+        since: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'wait_for_comments',
+    description: 'Long-poll until new or updated review comments arrive after the given cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'number', description: 'Cursor sequence number from previous call' },
+        timeoutMs: { type: 'number', default: 25000 },
+        agentId: { type: 'string', default: 'default-agent' },
+      },
+    },
+  },
+  {
+    name: 'claim_comments',
+    description: 'Claim one or more open comments with a lease so other agents do not duplicate work.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ids: { type: 'array', items: { type: 'string' } },
+        by: { type: 'string', default: 'agent' },
+      },
+      required: ['ids'],
+    },
+  },
+  {
+    name: 'reply_comment',
+    description: 'Reply to a pinned review comment thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        text: { type: 'string' },
+        by: { type: 'string', default: 'Agent' },
+      },
+      required: ['id', 'text'],
+    },
+  },
+  {
+    name: 'resolve_comment',
+    description: 'Mark a review comment as resolved (or wontfix) with an optional closing reply.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['resolved', 'wontfix'], default: 'resolved' },
+        reply: { type: 'string' },
+        by: { type: 'string', default: 'Agent' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'add_comment',
+    description: 'Post a new comment anchored to a Match screen or fragment.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        screenId: { type: 'string' },
+        caseName: { type: 'string' },
+        part: { type: 'string' },
+        fragmentId: { type: 'string' },
+        text: { type: 'string' },
+        by: { type: 'string', default: 'Agent' },
+      },
+      required: ['screenId', 'text'],
+    },
+  },
+]
+
+async function handleMcp(req, res) {
+  let msg
+  try {
+    msg = await readJsonBody(req)
+  } catch (e) {
+    return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: String(e.message) } })
+  }
+  const { id = null, method, params = {} } = msg
+  const ok = (result) => sendJson(res, 200, { jsonrpc: '2.0', id, result })
+  const err = (code, message) => sendJson(res, 200, { jsonrpc: '2.0', id, error: { code, message } })
+
+  if (method === 'initialize') {
+    return ok({
+      protocolVersion: '2025-06-18',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'match-canvas', version: '0.1.0' },
+    })
+  }
+  if (method === 'notifications/initialized') {
+    res.writeHead(204)
+    return res.end()
+  }
+  if (method === 'tools/list') {
+    return ok({ tools: MCP_TOOLS })
+  }
+  if (method === 'tools/call') {
+    const name = params.name
+    const args = params.arguments || {}
+    try {
+      let textOut = ''
+      if (name === 'list_screens') {
+        const idx = project.buildWorkspaceIndex()
+        const lines = [
+          `Project: ${idx.project.name} (${idx.project.screenCount} screens, ${idx.project.fragmentCount} fragments, ${idx.project.totalCases} fixture cases)`,
+          '',
+          'Screens:',
+          ...idx.screens.map((s) => `- ${s.id} (${s.cases.length} cases${s.parts.length ? `, parts: ${s.parts.join(', ')}` : ''}) → ${s.sourceFile}`),
+          '',
+          'Fragments:',
+          ...idx.fragments.map((f) => `- ${f.id} (${f.subtitle || f.screenId})`),
+        ]
+        textOut = lines.join('\n')
+      } else if (name === 'list_comments') {
+        const items = commentStore.list({
+          status: args.status || 'open',
+          screenId: args.screenId,
+          since: typeof args.since === 'number' ? args.since : undefined,
+        })
+        const cursor = commentStore.headSeq()
+        textOut = items.length
+          ? `Cursor: ${cursor}\n` + items.map((c) => commentStore.describe(c)).join('\n')
+          : `Cursor: ${cursor}\nNo matching comments.`
+      } else if (name === 'wait_for_comments') {
+        const agentId = args.agentId || 'default-agent'
+        const since = typeof args.since === 'number' ? args.since : commentStore.getCursor(agentId)
+        const waited = await commentStore.waitForChanges(since, args.timeoutMs)
+        const items = commentStore.list({ since })
+        commentStore.advanceCursor(agentId, waited.cursor)
+        textOut = items.length
+          ? `Cursor: ${waited.cursor}\n` + items.map((c) => commentStore.describe(c)).join('\n')
+          : `Cursor: ${waited.cursor}\nTimed out with no new comments.`
+      } else if (name === 'claim_comments') {
+        const claimed = commentStore.claim(args.ids || [], { by: args.by || 'agent' })
+        textOut = JSON.stringify(claimed)
+      } else if (name === 'reply_comment') {
+        const updated = commentStore.reply(args.id, { text: args.text, by: args.by || 'Agent', kind: 'agent' })
+        textOut = `Replied to #${updated.number} (${updated.id}).`
+      } else if (name === 'resolve_comment') {
+        const updated = commentStore.resolve(args.id, {
+          status: args.status || 'resolved',
+          reply: args.reply,
+          by: args.by || 'Agent',
+          kind: 'agent',
+        })
+        textOut = `Marked #${updated.number} (${updated.id}) as ${updated.status}.`
+      } else if (name === 'add_comment') {
+        const created = commentStore.add({ ...args, by: args.by || 'Agent' })
+        textOut = `Added ${commentStore.describe(created)}`
+      } else {
+        return err(-32601, `Unknown tool: ${name}`)
+      }
+      return ok({ content: [{ type: 'text', text: textOut }] })
+    } catch (e) {
+      return ok({ isError: true, content: [{ type: 'text', text: String(e.message || e) }] })
+    }
+  }
+  return err(-32601, `Method not found: ${method}`)
+}
+
+// ── HTTP Server ───────────────────────────────────────────────────────────
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${opts.host}:${opts.port}`)
+  const pathname = url.pathname
+
+  try {
+    if (pathname === '/mcp' && req.method === 'POST') {
+      return await handleMcp(req, res)
+    }
+
+    if (handleSFSymbolRequest && pathname.startsWith('/__sf/')) {
+      if (await handleSFSymbolRequest(req, res, url)) return
+    }
+
+    if (pathname === '/api/events') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      })
+      sseClients.add(res)
+      res.write(`data: ${JSON.stringify({ type: 'hello', cursor: commentStore.headSeq() })}\n\n`)
+      return req.on('close', () => sseClients.delete(res))
+    }
+
+    if (pathname === '/api/workspace') {
+      return sendJson(res, 200, project.buildWorkspaceIndex())
+    }
+
+    if (pathname === '/api/catalog') {
+      return sendJson(res, 200, project.readCatalog())
+    }
+
+    if (pathname === '/api/locales') {
+      return sendJson(res, 200, project.readLocales())
+    }
+
+    if (pathname === '/api/emergency-numbers') {
+      const raw = project.readEmergencyNumbers()
+      if (!raw) return sendJson(res, 404, { error: 'Not found' })
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      return res.end(raw)
+    }
+
+    const bundleMatch = pathname.match(/^\/api\/bundle\/([a-z0-9_-]+)\.js$/)
+    if (bundleMatch) {
+      const code = project.readBundle(bundleMatch[1])
+      if (code === null) return sendJson(res, 404, { error: `Bundle not found: ${bundleMatch[1]}` })
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' })
+      return res.end(code)
+    }
+
+    const fixtureMatch = pathname.match(/^\/api\/fixture\/([a-z0-9_-]+)$/)
+    if (fixtureMatch) {
+      if (req.method === 'PUT') {
+        const body = await readBody(req)
+        JSON.parse(body) // validate JSON
+        project.writeFixture(fixtureMatch[1], body)
+        return sendJson(res, 200, { ok: true })
+      }
+      return sendJson(res, 200, project.readFixture(fixtureMatch[1]))
+    }
+
+    if (pathname === '/api/fonts') {
+      const dir = path.join(project.projectRoot, 'build', 'canvas', 'fonts')
+      const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /\.(ttf|otf)$/i.test(f)).sort() : []
+      return sendJson(res, 200, { files })
+    }
+
+    if (pathname.startsWith('/api/fonts/')) {
+      const name = path.basename(decodeURIComponent(pathname.slice('/api/fonts/'.length)))
+      if (!/\.(ttf|otf)$/i.test(name)) return sendJson(res, 404, { error: 'Font not found' })
+      const file = path.join(project.projectRoot, 'build', 'canvas', 'fonts', name)
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+        res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' })
+        return res.end(fs.readFileSync(file))
+      }
+      return sendJson(res, 404, { error: 'Font not found' })
+    }
+
+    if (pathname === '/api/rebuild' && req.method === 'POST') {
+      const result = project.rebuildBundles()
+      broadcast({ type: 'bundles_rebuilt', ...result })
+      return sendJson(res, result.ok ? 200 : 500, result)
+    }
+
+    // ── Fast Mac Catalyst SwiftUI Renderer (match/packages/ios/MatchUI) ──
+    if (pathname === '/api/catalyst-render' && req.method === 'POST') {
+      const catalystEntry = path.resolve(project.webRendererDir, '../ios-catalyst/runner.mjs')
+      if (!fs.existsSync(catalystEntry)) {
+        return sendJson(res, 501, { error: 'match/packages/dev/ios-catalyst/runner.mjs not found' })
+      }
+      const mod = await import('file://' + catalystEntry)
+      const { items, opts: renderOpts } = await readJsonBody(req)
+      const out = await mod.renderSwiftUI(items || [], {
+        width: renderOpts?.width ?? 390,
+        dark: renderOpts?.dark ?? true,
+        minHeight: renderOpts?.minHeight,
+      })
+      return sendJson(res, 200, {
+        ios: {
+          ms: out.ms,
+          built: out.built,
+          files: (out.files || []).map((f) => '/api/catalyst-out/' + encodeURIComponent(f)),
+        },
+      })
+    }
+
+    if (pathname.startsWith('/api/catalyst-out/')) {
+      const catalystEntry = path.resolve(project.webRendererDir, '../ios-catalyst/runner.mjs')
+      if (!fs.existsSync(catalystEntry)) return sendJson(res, 404, { error: 'Not found' })
+      const mod = await import('file://' + catalystEntry)
+      const name = path.basename(decodeURIComponent(pathname.slice('/api/catalyst-out/'.length)))
+      const outFile = path.join(mod.catalystOutDir(), name)
+      if (fs.existsSync(outFile) && fs.statSync(outFile).isFile()) {
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
+        return res.end(fs.readFileSync(outFile))
+      }
+      return sendJson(res, 404, { error: 'Catalyst render image not found' })
+    }
+
+    // ── On-demand Native iOS / Android PNG Parity Peek ──────────────────
+    if (pathname === '/api/native-render' && req.method === 'POST') {
+      const devDir = path.resolve(project.webRendererDir, '..')
+      const devEntry = path.join(devDir, 'match-dev.mjs')
+      if (!fs.existsSync(devEntry)) {
+        return sendJson(res, 501, { error: 'match-dev.mjs native render harness not found in this project' })
+      }
+      const prevCwd = process.cwd()
+      try {
+        process.chdir(project.projectRoot)
+        const mod = await import('file://' + devEntry)
+        const { items, opts: renderOpts, lanes } = await readJsonBody(req)
+        const out = await mod.render(items, renderOpts, lanes || ['ios', 'android'])
+        const outRoot = path.join(mod.work, 'out')
+        for (const r of Object.values(out)) {
+          r.files = (r.files || []).map((f) => '/api/native-out/' + path.relative(outRoot, f))
+        }
+        return sendJson(res, 200, out)
+      } finally {
+        process.chdir(prevCwd)
+      }
+    }
+
+    if (pathname.startsWith('/api/native-out/')) {
+      const relOut = path.normalize(pathname.slice('/api/native-out/'.length)).replace(/^(\.\.([/\\]))+/, '')
+      const outFile = path.join(project.projectRoot, '.match-dev', 'out', relOut)
+      if (fs.existsSync(outFile) && fs.statSync(outFile).isFile()) {
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
+        return res.end(fs.readFileSync(outFile))
+      }
+      return sendJson(res, 404, { error: 'Native render image not found' })
+    }
+
+    // ── Comments API (studio-kit compatible) ────────────────────────────
+    if (pathname === '/api/comments' && req.method === 'GET') {
+      const status = url.searchParams.get('status') || 'all'
+      const screenId = url.searchParams.get('screenId') || undefined
+      return sendJson(res, 200, {
+        cursor: commentStore.headSeq(),
+        comments: commentStore.list({ status, screenId }),
+      })
+    }
+
+    if (pathname === '/api/comments' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const created = commentStore.add(body)
+      return sendJson(res, 201, created)
+    }
+
+    const commentAction = pathname.match(/^\/api\/comments\/([a-zA-Z0-9_-]+)(?:\/(reply|resolve|reopen))?$/)
+    if (commentAction) {
+      const [, cid, action] = commentAction
+      if (req.method === 'DELETE' && !action) {
+        return sendJson(res, 200, commentStore.remove(cid))
+      }
+      if (req.method === 'POST' && action === 'reply') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, commentStore.reply(cid, body))
+      }
+      if (req.method === 'POST' && action === 'resolve') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, commentStore.resolve(cid, body))
+      }
+      if (req.method === 'POST' && action === 'reopen') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, commentStore.reopen(cid, body))
+      }
+    }
+
+    // ── Live Match Web Renderer assets (served directly from the project's Match) ──
+    if (pathname === '/match/match-tokens.css') {
+      res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' })
+      return res.end(project.readMatchRendererCss())
+    }
+    if (pathname.startsWith('/match/')) {
+      const rel = path.normalize(pathname.slice('/match/'.length)).replace(/^(\.\.[/\\])+/, '')
+      const target = path.join(project.webRendererDir, rel)
+      if (target.startsWith(project.webRendererDir) && fs.existsSync(target) && fs.statSync(target).isFile()) {
+        const ext = path.extname(target)
+        res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': 'no-store' })
+        return res.end(fs.readFileSync(target))
+      }
+      return sendJson(res, 404, { error: 'Match renderer file not found' })
+    }
+
+    // ── MatchCanvas static UI ───────────────────────────────────────────
+    const rel = pathname === '/' ? 'index.html' : pathname.slice(1)
+    const safeRel = path.normalize(rel).replace(/^(\.\.[/\\])+/, '')
+    const filePath = path.join(uiDir, safeRel)
+    if (filePath.startsWith(uiDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const ext = path.extname(filePath)
+      res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream', 'cache-control': 'no-store' })
+      return res.end(fs.readFileSync(filePath))
+    }
+
+    res.writeHead(404)
+    res.end('Not found')
+  } catch (e) {
+    sendJson(res, 500, { error: String(e.message || e) })
+  }
+})
+
+server.listen(opts.port, opts.host, () => {
+  const idx = project.buildWorkspaceIndex()
+  console.log(`\n  MatchCanvas  →  http://${opts.host}:${opts.port}/`)
+  console.log(`  MCP endpoint →  http://${opts.host}:${opts.port}/mcp`)
+  console.log(`  Project      →  ${idx.project.name} (${idx.project.screenCount} screens, ${idx.project.fragmentCount} fragments, ${idx.project.totalCases} cases)\n`)
+})
