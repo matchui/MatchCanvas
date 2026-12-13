@@ -40,7 +40,7 @@ const view = {
   selectedId: null,
   collapsed: new Set(), // artboardIds folded back to one case; every other artboard lays out all its fixture cases
   compareId: null,  // artboardId in Light/Dark/Cockpit compare strip
-  nativeId: null,   // artboardId showing live SwiftUI & Compose PNG parity peek
+  nativeId: null,   // artboardId showing native renderer snapshots
 }
 
 // Every fixture case of a screen is laid out side by side unless the artboard was collapsed
@@ -306,6 +306,15 @@ async function evaluateArtboard(inst, opts = {}) {
   for (const [k, v] of Object.entries(cfg)) {
     session.setConfig(k, typeof v === 'string' ? v : JSON.stringify(v))
   }
+  // MatchUIKit accessibilityLarge and Android fontScale 2.0 both map to accessibility2.
+  const locale = inst.overrideLocale || view.locale
+  session.setConfig('locale', JSON.stringify(locale))
+  session.setConfig('env', JSON.stringify({
+    w: preset.w, h: preset.h, sizeClass: preset.w < 600 ? 'compact' : 'regular',
+    locale, rtl: localesMeta.some(l => l.code === locale && l.dir === 'rtl'),
+    scheme: (inst.overrideTheme || view.theme) === 'light' ? 'light' : 'dark',
+    dynamicType: view.big ? 'accessibility2' : 'large',
+  }))
   session.update(JSON.stringify(inst.facts || {}))
   // Prime closure actions on initial render before replaying taps
   session.screenJson(inst.part || '')
@@ -406,7 +415,7 @@ function scheduleLiveTimer(inst) {
     inst.liveTimer = null
     if (view.tool !== 'interact' || window.__matchCanvasShotActive) return
     inst.liveClock = Number(inst.liveClock || 0) + Math.max(1, delay)
-    renderArtboardContent(inst)
+    renderArtboardContent(inst, { timer: true })
   }, Math.max(1, delay))
 }
 
@@ -424,7 +433,6 @@ async function renderArtboardContent(inst, opts = {}) {
   inst.rootEl.setAttribute('data-theme', theme)
   inst.rootEl.setAttribute('data-platform', platform)
   inst.rootEl.setAttribute('dir', rtl ? 'rtl' : 'ltr')
-  inst.rootEl.style.setProperty('--m-scale', view.big ? (platform === 'android' ? '1.65' : '1.45') : '1')
   inst.rootEl.style.width = `${width}px`
   if (!isFragment) inst.rootEl.style.height = `${preset.h}px`
   if (inst.bezelEl) {
@@ -469,6 +477,8 @@ async function renderArtboardContent(inst, opts = {}) {
       catalog,
       locale,
       platform,
+      big: view.big,
+      cockpit: theme === 'cockpit',
       slotMode: view.parity ? 'parity' : 'rich',
       container: inst.mountBody,
       footContainer: inst.mountFoot,
@@ -512,6 +522,7 @@ async function renderArtboardContent(inst, opts = {}) {
         })
       }, { passive: true })
     }
+    if (inst.nativeHost && !opts.timer && (!opts.preserveScroll || opts.interactiveTap)) loadNativeParity(inst, screen)
     inst.renderedScreen = screen
     inst.rendered = true
     inst.runMeasures = res.runMeasures
@@ -677,7 +688,7 @@ async function createArtboardElement(spec) {
     natBtn.type = 'button'
     natBtn.className = `mc-ab-btn${view.nativeId === inst.id ? ' active' : ''}`
     natBtn.textContent = 'Native'
-    natBtn.title = 'Render real SwiftUI (iOS) & Compose (Android) PNGs side-by-side'
+    natBtn.title = 'Render selected platforms with MatchUIKit and Android Views'
     natBtn.onclick = (e) => {
       e.stopPropagation()
       view.nativeId = view.nativeId === inst.id ? null : inst.id
@@ -812,10 +823,13 @@ async function rebuildStage({ reframe = false } = {}) {
         strip.append(el)
         const nativeHost = document.createElement('div')
         nativeHost.className = 'mc-native-card'
-        nativeHost.innerHTML = '<div class="mc-native-status">Rendering native SwiftUI &amp; Compose PNGs…</div>'
+        nativeHost.innerHTML = '<div class="mc-native-status">Rendering native preview…</div>'
         strip.append(nativeHost)
         track.append(strip)
-        loadNativeParity(item.id, nativeHost)
+        const inst = artboardInstances.get(item.id)
+        inst.nativeHost = nativeHost
+        inst.rendered = 'loading'
+        renderArtboardContent(inst)
       } else if (isDuo) {
         const pair = document.createElement('div')
         pair.className = 'mc-duo-pair'
@@ -884,11 +898,12 @@ async function rebuildStage({ reframe = false } = {}) {
   }
 }
 
-async function loadNativeParity(artboardId, hostEl) {
-  const inst = artboardInstances.get(artboardId)
-  if (!inst) return
+async function loadNativeParity(inst, screen) {
+  const hostEl = inst.nativeHost
+  const request = Symbol()
+  inst.nativeRequest = request
+  hostEl.textContent = 'Rendering native preview…'
   try {
-    const screen = inst.lastScreen || (await evaluateArtboard(inst))
     const screenBgDark = screen?.bg && /^((radial:)?#0|#1)/i.test(screen.bg)
     const opts = {
       locale: view.locale,
@@ -897,11 +912,11 @@ async function loadNativeParity(artboardId, hostEl) {
       big: view.big,
       width: view.width,
     }
-    // Use the fast standalone Mac Catalyst SwiftUI renderer (compiles match/packages/ios/MatchUI)
-    const res = await fetch('/api/catalyst-render', {
+    const res = await fetch('/api/native-render', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
+        lanes: view.platform === 'both' ? ['ios', 'android'] : [view.platform],
         items: [{ name: `${inst.screenId}-${inst.caseName || 'live'}`, screen }],
         opts,
       }),
@@ -909,13 +924,14 @@ async function loadNativeParity(artboardId, hostEl) {
     const data = await res.json()
     if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`)
 
+    if (inst.nativeRequest !== request) return
     hostEl.replaceChildren()
     for (const [lane, out] of Object.entries(data)) {
       const col = document.createElement('div')
       col.className = 'mc-native-lane'
       const head = document.createElement('div')
       head.className = 'mc-ab-head'
-      head.innerHTML = `<div class="mc-ab-meta"><span class="mc-ab-title">${lane === 'ios' ? 'Real SwiftUI · Mac Catalyst' : 'Native · Compose'}</span><span class="mc-ab-plat${lane === 'android' ? ' android' : ''}">${out.ms ?? '?'} ms${out.built ? ' (rebuilt)' : ''}</span></div>`
+      head.innerHTML = `<div class="mc-ab-meta"><span class="mc-ab-title">${lane === 'ios' ? 'MatchUIKit · Catalyst' : 'Android Views · layoutlib'}</span><span class="mc-ab-plat${lane === 'android' ? ' android' : ''}">${out.ms ?? '?'} ms${out.built ? ' (rebuilt)' : ''}</span></div>`
       col.append(head)
       if (out.error) {
         const err = document.createElement('div')
@@ -923,6 +939,12 @@ async function loadNativeParity(artboardId, hostEl) {
         err.textContent = out.error
         col.append(err)
       } else {
+        for (const warning of Object.values(out.issues || {}).flat()) {
+          const issue = document.createElement('div')
+          issue.className = 'mc-native-status'
+          issue.textContent = warning
+          col.append(issue)
+        }
         for (const f of out.files || []) {
           const img = new Image()
           img.className = 'mc-native-img'
@@ -934,7 +956,7 @@ async function loadNativeParity(artboardId, hostEl) {
       hostEl.append(col)
     }
   } catch (e) {
-    hostEl.innerHTML = `<div class="mc-native-status">Native render unavailable:\n${String(e.message || e)}</div>`
+    if (inst.nativeRequest === request) hostEl.textContent = 'Native render unavailable\n' + String(e.message || e)
   }
 }
 
@@ -1191,6 +1213,9 @@ async function init() {
   }
   if (!localesMeta.length) $('ctrl-locale').append(new Option('en', 'en'))
 
+  const params = new URLSearchParams(location.search)
+  if (params.has('screen')) view.search = $('search').value = params.get('screen')
+  if (params.get('big') === '1') view.big = $('ctrl-big').checked = true
   // Wire toolbar controls
   for (const btn of document.querySelectorAll('[data-tool]')) {
     btn.onclick = () => setTool(btn.dataset.tool)
