@@ -1,5 +1,12 @@
+import { listStates } from './state-cases.js'
+import { renderState, settleStates } from './states.js'
+import { replay, findNodeById } from './replay.js'
 import { renderMatchScreen } from '/match/renderer.js'
 import { createCommentsController } from './comments-ui.js'
+import { renderMatrix, resolveMatrixVariants, matrixStats } from './matrix.js'
+
+// The project's own icon table, read by the renderer's icons.js before the generic one.
+globalThis.__MATCH_ICON_GLYPHS__ = await fetch('/api/icon-glyphs').then((r) => r.json()).catch(() => ({}))
 
 const $ = (id) => document.getElementById(id)
 
@@ -8,6 +15,10 @@ let workspace = null
 let catalog = {}
 let localesMeta = []
 let emergencyNumbersRaw = null
+let matrixVariants = [] // the long-text matrix every case is also drawn in (matrix.js)
+let catalogRev = 0      // bumped when the catalog reloads, so cached matrix renders of old strings miss
+let bundleGen = 0       // bumped when bundles are rebuilt, so each case's screen is evaluated again
+let checkingAll = false // the headless check drives the matrix itself
 
 const bundleCache = new Map()
 const fixtureCache = new Map()
@@ -70,17 +81,70 @@ function scheduleVisibilityCheck() {
 }
 
 function mountVisibleArtboards() {
-  const pad = 650
+  // Read all geometry before mounting. Alternating reads and writes forces
+  // a layout of the entire stage for each phone that enters the viewport.
+  const visible = []
+  const pad = 110
   const vw = window.innerWidth
   const vh = window.innerHeight
   for (const inst of artboardInstances.values()) {
-    if (inst.rendered || !inst.el) continue
+    if (inst.rendered || !inst.el || !!inst.state !== stateMode()) continue
     const r = inst.el.getBoundingClientRect()
     if (r.right >= -pad && r.left <= vw + pad && r.bottom >= -pad && r.top <= vh + pad) {
+      if (visible.length >= (stateMode() ? 3 : 2)) {
+        scheduleVisibilityCheck()
+        break
+      }
       inst.rendered = 'loading'
-      renderArtboardContent(inst)
+      visible.push(inst)
     }
   }
+  if (!visible.length) {
+    if (stateMode() && !stateFocus) warmNearbyStates()
+    return
+  }
+  if (stateMode()) {
+    const seq = rebuildSeq
+    if (!visRaf && !stateFocus) warmNearbyStates()
+    renderStateBatch(visible, seq, performance.now()).catch(error => {
+      if (seq === rebuildSeq) setStatus(error.message, 'error')
+    })
+  } else {
+    for (const inst of visible) renderArtboardContent(inst)
+  }
+}
+
+// Warm the next screenful a phone at a time. Recheck geometry after a
+// pan, and drop the work when a query or settings change replaces the grid.
+let warmTimer
+function warmNearbyStates() {
+  if (warmTimer || searchTimer || document.hidden) return
+  const seq = rebuildSeq
+  warmTimer = setTimeout(async () => {
+    warmTimer = null
+    if (seq !== rebuildSeq || searchTimer || document.hidden || visRaf || transformFrame) return
+    for (const inst of artboardInstances.values()) {
+      if (!inst.cacheable || inst.rendered) continue
+      const r = inst.el.getBoundingClientRect()
+      if (r.top > innerHeight * 2 || r.bottom < -innerHeight || r.left > innerWidth || r.right < 0) continue
+      inst.rendered = 'loading'
+      try {
+        await renderStateBatch([inst], seq, performance.now(), true)
+      } catch (error) {
+        if (seq === rebuildSeq) setStatus(error.message, 'error')
+      }
+      if (seq === rebuildSeq) warmNearbyStates()
+      break
+    }
+  }, 35)
+}
+
+let transformFrame = 0
+function requestTransform() {
+  if (!transformFrame) transformFrame = requestAnimationFrame(() => {
+    transformFrame = 0
+    applyTransform()
+  })
 }
 
 function applyTransform() {
@@ -88,7 +152,8 @@ function applyTransform() {
   const spacing = Math.max(12, Math.min(44, 22 * view.scale))
   gridBgEl.style.backgroundSize = `${spacing}px ${spacing}px`
   gridBgEl.style.backgroundPosition = `${view.x % spacing}px ${view.y % spacing}px`
-  $('zoom-reset').textContent = `${Math.round(view.scale * 100)}%`
+  const zoom = Math.round(view.scale * 100) + '%'
+  if ($('zoom-reset').textContent !== zoom) $('zoom-reset').textContent = zoom
   scheduleVisibilityCheck()
 }
 
@@ -98,16 +163,17 @@ function zoomAt(factor, clientX, clientY) {
   view.x = clientX - (clientX - view.x) * ratio
   view.y = clientY - (clientY - view.y) * ratio
   view.scale = next
-  applyTransform()
+  requestTransform()
 }
 
 function fitRect(stageRect, padding = 90) {
-  const vw = window.innerWidth - ($('comments-drawer').hidden ? 0 : 348)
-  const vh = window.innerHeight - 120
+  const vw = window.innerWidth - ($('comments-drawer').hidden && $('inspector-drawer').hidden ? 0 : 348)
+  const top = window.innerWidth <= 1360 ? 115 : 70
+  const vh = window.innerHeight - top - 50
   const s = Math.max(0.16, Math.min(1.15, Math.min((vw - padding * 2) / stageRect.w, (vh - padding * 2) / stageRect.h)))
   view.scale = s
   view.x = padding + (vw - padding * 2 - stageRect.w * s) / 2 - stageRect.x * s
-  view.y = 70 + (vh - padding * 2 - stageRect.h * s) / 2 - stageRect.y * s
+  view.y = top + (vh - padding * 2 - stageRect.h * s) / 2 - stageRect.y * s
   applyTransform()
 }
 
@@ -143,7 +209,7 @@ viewportEl.addEventListener('wheel', (ev) => {
   } else {
     view.x -= ev.deltaX
     view.y -= ev.deltaY
-    applyTransform()
+    requestTransform()
   }
 }, { passive: false })
 
@@ -169,7 +235,7 @@ viewportEl.addEventListener('pointermove', (ev) => {
     view.y += ev.clientY - dragState.lastY
     dragState.lastX = ev.clientX
     dragState.lastY = ev.clientY
-    applyTransform()
+    requestTransform()
   } else if (dragState.mode === 'zoom') {
     const x = Math.min(dragState.startX, ev.clientX)
     const y = Math.min(dragState.startY, ev.clientY)
@@ -222,6 +288,11 @@ window.addEventListener('keydown', (ev) => {
   }
   if (isTyping(ev.target) || commentsCtrl.isComposing()) return
 
+  if (stateMode() && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
+    ev.preventDefault()
+    return stepStates(ev.key === 'ArrowLeft' ? -1 : 1)
+  }
+  if (stateMode() && stateFocus && ev.key === 'Escape' && view.tool === 'interact') return $('state-grid').click()
   if (ev.code === 'Space') {
     ev.preventDefault()
     spaceHeld = true
@@ -275,80 +346,26 @@ async function loadFixture(screenId) {
   return fx
 }
 
-function findNodeById(node, targetId) {
-  if (!node || typeof node !== 'object') return null
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = findNodeById(item, targetId)
-      if (found) return found
-    }
-    return null
-  }
-  if (node.id === targetId) return node
-  for (const key of ['lead', 'peek', 'body', 'foot', 'c', 'btns', 'dialog', 'sheet']) {
-    if (node[key]) {
-      const found = findNodeById(node[key], targetId)
-      if (found) return found
-    }
-  }
-  return null
-}
-
 async function evaluateArtboard(inst, opts = {}) {
   const bundle = await loadBundle(inst.screenId)
-  const session = bundle.createSession()
   const preset = DEVICE_PRESETS[view.device] || DEVICE_PRESETS.phone
-  session.setConfig('viewport', JSON.stringify({ w: preset.w, h: preset.h, top: 59, bottom: 34 }))
-  const cfg = { ...(inst.config || {}) }
-  if (inst.screenId === 'help' && emergencyNumbersRaw && !cfg.numbers) {
-    cfg.numbers = emergencyNumbersRaw
-  }
-  for (const [k, v] of Object.entries(cfg)) {
-    session.setConfig(k, typeof v === 'string' ? v : JSON.stringify(v))
-  }
-  // MatchUIKit accessibilityLarge and Android fontScale 2.0 both map to accessibility2.
   const locale = inst.overrideLocale || view.locale
-  session.setConfig('locale', JSON.stringify(locale))
-  session.setConfig('env', JSON.stringify({
-    w: preset.w, h: preset.h, sizeClass: preset.w < 600 ? 'compact' : 'regular',
-    locale, rtl: localesMeta.some(l => l.code === locale && l.dir === 'rtl'),
+  let { screen, session, commands } = replay(bundle, inst, {
+    preset, emergencyNumbersRaw,
     scheme: (inst.overrideTheme || view.theme) === 'light' ? 'light' : 'dark',
-    dynamicType: view.big ? 'accessibility2' : 'large',
-  }))
-  session.update(JSON.stringify(inst.facts || {}))
-  // Prime closure actions on initial render before replaying taps
-  session.screenJson(inst.part || '')
-
-  const commands = []
-  for (const [i, [a, x]] of (inst.taps || []).entries()) {
-    const handled = session.tap(a, x || '')
-    if (!handled) commands.push({ _unhandled: true, action: a, arg: x })
-    const drained = JSON.parse(session.commandsJson() || '[]')
-    commands.push(...drained)
-    if (opts.interactiveTap && i === (inst.taps || []).length - 1) performCanvasCommands(drained)
-  }
-  for (const ev of inst.events || []) {
-    session.event(JSON.stringify(ev))
-    commands.push(...JSON.parse(session.commandsJson() || '[]'))
-  }
-  const clockMs = Number(inst.clock || 0) + Number(inst.liveClock || 0)
-  if (clockMs > 0) {
-    session.advance(clockMs)
-    commands.push(...JSON.parse(session.commandsJson() || '[]'))
-  }
-
-  let screen = JSON.parse(session.screenJson(inst.part || ''))
-  if (typeof inst.scrollY === 'number' && inst.scrollY > 0) {
-    const step = Math.max(1, Number(screen.ss || 16))
-    const bucket = Math.floor(Math.max(0, inst.scrollY) / step)
-    session.tap('__scrollY', String(bucket * step))
-    screen = JSON.parse(session.screenJson(inst.part || ''))
-  }
+    env: { locale, rtl: localesMeta.some(l => l.code === locale && l.dir === 'rtl'),
+      sizeClass: preset.w < 600 ? 'compact' : 'regular', dynamicType: view.big ? 'accessibility2' : 'large' },
+    onCommands: opts.interactiveTap ? performCanvasCommands : null,
+  })
   if (inst.nodeId) {
     const extracted = findNodeById(screen, inst.nodeId)
-    screen = extracted
-      ? { v: 1, body: [extracted] }
-      : { v: 1, body: [{ t: 'text', v: `Fragment node #${inst.nodeId} not present in this state`, s: 'sub', tone: 'dim' }] }
+    if (extracted && extracted === screen.dialog) screen = { v: 1, body: [], dialog: extracted }
+    else if (extracted && extracted === screen.sheet) screen = { v: 1, body: [], sheet: extracted }
+    else if (extracted && typeof extracted.t === 'string') screen = { v: 1, body: [extracted] }
+    else {
+      inst.fragmentMissing = true
+      screen = { v: 1, body: [{ t: 'text', v: `Fragment node #${inst.nodeId} not present in this state`, s: 'sub', tone: 'dim' }] }
+    }
   }
 
   inst.session = session
@@ -420,6 +437,7 @@ function scheduleLiveTimer(inst) {
 }
 
 async function renderArtboardContent(inst, opts = {}) {
+  if (inst.state) return drawState(inst)
   if (!inst.mountBody) return
   const platform = inst.overridePlatform || (view.platform === 'both' ? 'ios' : view.platform)
   const theme = inst.overrideTheme || view.theme
@@ -537,8 +555,240 @@ async function renderArtboardContent(inst, opts = {}) {
     })
     scheduleLiveTimer(inst)
     if (view.selectedId === inst.id) syncInspector(inst)
+    inst.mainErrors = auditRendered(inst)
+    setArtboardErrors(inst)
   } catch (e) {
     inst.mountBody.innerHTML = `<div class="mc-artboard-err">${String(e.message || e)}</div>`
+    inst.mainErrors = [`threw: ${String(e.message || e)}`]
+    setArtboardErrors(inst)
+  }
+  inst.matrixPromise = checkingAll ? null : queueMatrix(inst)
+}
+
+// ── Long-text matrix: each case again in de / th / big / 320 / dark, by the quick web renderer ──
+// The matrix draws the fixture case itself (not the taps or live clock the artboard has since
+// collected), so it stays the case's matrix while someone plays with the artboard.
+function caseStateOf(inst) {
+  if (inst.fixedSpec) return inst.fixedSpec
+  const c = (inst.allCases || []).find((x) => x.name === inst.caseName)
+  if (!c) return { part: inst.part || '', facts: inst.facts, taps: [], config: inst.config, clock: inst.clock, events: inst.events, scrollY: inst.scrollY }
+  return {
+    part: c.part || inst.part || '', facts: c.facts || {}, taps: c.taps || [], config: c.config || {},
+    clock: Number(c.clock || 0), events: c.events || [], scrollY: Number(c.scrollY || 0),
+  }
+}
+
+const platformOf = (inst) => inst.overridePlatform || (view.platform === 'both' ? 'ios' : view.platform)
+
+/** The matrix results for one case state of an artboard ([] when a node fragment's node is not in it). */
+async function matrixFor(inst, state, platform) {
+  try {
+    const shadow = { screenId: inst.screenId, nodeId: inst.nodeId, liveClock: 0, ...JSON.parse(JSON.stringify(state)) }
+    const screen = await evaluateArtboard(shadow)
+    if (shadow.fragmentMissing) return []
+    return await renderMatrix(screen, { catalog, catalogRev, platform, variants: matrixVariants, localesMeta })
+  } catch (e) {
+    return [{ variant: { tag: 'matrix' }, node: null, audit: null, issues: [`threw: ${String(e.message || e)}`] }]
+  }
+}
+
+// A six-variant audit is secondary to an interactive phone. Keep one
+// artboard's variants in flight, and skip stale work from earlier queries.
+let matrixTail = Promise.resolve()
+function queueMatrix(inst) {
+  if (!inst.matrixEl || !matrixVariants.length) return
+  const job = matrixTail.then(async () => {
+    if (checkingAll || searchTimer || artboardInstances.get(inst.id) !== inst) return
+    await runMatrix(inst)
+  })
+  matrixTail = job.catch(error => setStatus(error.message, 'error'))
+  return job
+}
+
+async function runMatrix(inst) {
+  if (!inst.matrixEl || !matrixVariants.length) return
+  const platform = platformOf(inst)
+  const state = caseStateOf(inst)
+  // Nothing that decides the case's screen changed: the strip already shows it.
+  const memo = JSON.stringify([state, bundleGen, catalogRev, platform, view.device, inst.caseName])
+  if (memo === inst.matrixMemo) return inst.matrixDone
+  inst.matrixMemo = memo
+  const seq = (inst.matrixSeq || 0) + 1
+  inst.matrixSeq = seq
+  inst.matrixDone = (async () => {
+    const results = await matrixFor(inst, state, platform)
+    if (seq !== inst.matrixSeq || artboardInstances.get(inst.id) !== inst) return
+    inst.matrixResults = results
+    inst.matrixErrors = results.flatMap((r) => r.issues.map((i) => `${r.variant.tag} · ${i}`))
+    drawMatrix(inst, results)
+    setArtboardErrors(inst)
+  })()
+  return inst.matrixDone
+}
+
+function drawMatrix(inst, results) {
+  const el = inst.matrixEl
+  el.replaceChildren()
+  for (const r of results) {
+    const cell = document.createElement('div')
+    cell.className = `mc-mx-cell${r.issues.length ? ' bad' : ''}`
+    const head = document.createElement('div')
+    head.className = 'mc-mx-head'
+    const tag = document.createElement('span')
+    tag.className = 'mc-mx-tag'
+    tag.textContent = r.variant.tag
+    head.append(tag)
+    if (r.issues.length) {
+      const b = document.createElement('span')
+      b.className = 'mc-err-badge'
+      b.textContent = `✕ ${r.issues.length}`
+      head.append(b)
+    }
+    cell.title = r.issues.length ? r.issues.join('\n') : `${r.variant.tag}: no problems · click to enlarge`
+    cell.append(head)
+    if (r.node && r.audit) {
+      const frame = document.createElement('div')
+      frame.className = 'mc-mx-frame'
+      frame.style.setProperty('--w', `${r.audit.width || r.variant.width}px`)
+      frame.style.setProperty('--h', `${r.audit.height}px`)
+      // The same content can sit in two artboards (a screen's part case and its part fragment).
+      frame.append(r.node.isConnected ? r.node.cloneNode(true) : r.node)
+      cell.append(frame)
+      if (r.issues.length) {
+        const list = document.createElement('div')
+        list.className = 'mc-mx-issues'
+        list.textContent = r.issues.join('\n')
+        cell.append(list)
+      }
+    }
+    cell.addEventListener('click', (ev) => { ev.stopPropagation(); cell.classList.toggle('zoomed') })
+    el.append(cell)
+  }
+}
+
+// ── Render errors: caught on every artboard, counted for the whole canvas ──
+// Anything the renderer could not draw, or words that did not resolve, is an error: an unknown node,
+// a missing icon, a catalog key with no string, a raw format placeholder, "undefined"/"NaN"/"[object
+// Object]" in visible text, a fragment whose node is gone, or an exception while evaluating.
+const renderErrors = new Map() // artboard id -> { title, caseName, errors }
+window.__matchCanvasErrors = renderErrors
+
+function auditRendered(inst) {
+  const errs = []
+  if (inst.fragmentMissing) errs.push(`fragment node #${inst.nodeId} not in case ${inst.caseName || ''}`)
+  inst.fragmentMissing = false
+  const roots = [inst.mountBody, inst.mountFoot].filter(Boolean)
+  for (const root of roots) {
+    for (const m of root.querySelectorAll('.m-icon-missing')) errs.push(m.title || m.textContent.trim())
+    const text = root.innerText || ''
+    const bad = text.match(/⟦missing⟧[^\n]{0,40}|%(?:\d+\$)?[@dsf]|\bundefined\b|\bNaN\b|\[object Object\]/g)
+    if (bad) for (const b of new Set(bad)) errs.push(`text: ${b}`)
+  }
+  return [...new Set(errs)]
+}
+
+function setArtboardErrors(inst) {
+  const errs = [...(inst.mainErrors || []), ...(inst.matrixErrors || [])]
+  inst.renderErrors = errs
+  if (errs.length) renderErrors.set(inst.id, { title: inst.title, caseName: inst.caseName, errors: errs })
+  else renderErrors.delete(inst.id)
+  inst.el?.classList.toggle('mc-has-error', errs.length > 0)
+  if (inst.errEl) {
+    inst.errEl.textContent = errs.length ? `✕ ${errs.length}` : ''
+    inst.errEl.title = errs.join('\n')
+    inst.errEl.style.display = errs.length ? '' : 'none'
+  }
+  updateErrorPill()
+}
+
+function updateErrorPill() {
+  let pill = document.querySelector('.mc-error-pill')
+  if (!pill) {
+    pill = document.createElement('button')
+    pill.type = 'button'
+    pill.className = 'mc-error-pill'
+    pill.onclick = () => {
+      const ids = [...renderErrors.keys()]
+      if (!ids.length) return
+      const i = (ids.indexOf(view.selectedId) + 1) % ids.length
+      selectArtboard(ids[i])
+      focusArtboard(ids[i])
+    }
+    document.body.append(pill)
+  }
+  const n = renderErrors.size
+  pill.hidden = n === 0
+  pill.textContent = `✕ ${n} artboard${n === 1 ? '' : 's'} with render errors`
+  pill.title = [...renderErrors.values()].map((r) => `${r.title}${r.caseName ? ' · ' + r.caseName : ''}: ${r.errors.join('; ')}`).join('\n')
+}
+
+/**
+ * Every artboard in every fixture case, rendered and audited, with its long-text matrix (the
+ * headless check runs this). One entry per (artboard, case, variant) with errors; a variant is ''
+ * for the artboard itself. The same screen reached from two artboards is reported once.
+ */
+window.__matchCanvasCheckAll = async () => {
+  const out = []
+  const seen = new Set()
+  const t0 = performance.now()
+  const stats0 = { ...matrixStats }
+  let caseCount = 0
+  const report = (inst, variant, errors) => {
+    if (!errors.length) return
+    const key = `${inst.screenId}|${inst.nodeId}|${inst.caseName}|${variant}|${errors.join('|')}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ artboard: inst.title, screenId: inst.screenId, caseName: inst.caseName, variant, errors })
+  }
+  // Artboards first, one case at a time (they share one live instance); the matrix of every case
+  // is collected and drawn afterwards in batches, so the batch shares its frame waits.
+  const jobs = []
+  checkingAll = true
+  try {
+  for (const inst of artboardInstances.values()) {
+    if (!inst.mountBody || inst.isSubVariant) continue
+    // A node fragment is pinned to its own case (other states need not contain the node).
+    const cases = inst.allCases?.length && !inst.nodeId ? inst.allCases : [null]
+    const saved = { caseName: inst.caseName, part: inst.part, facts: inst.facts, taps: inst.taps, config: inst.config, clock: inst.clock, events: inst.events, scrollY: inst.scrollY }
+    for (const c of inst.fixedFacts ? [null] : cases) {
+      if (c) Object.assign(inst, {
+        caseName: c.name, part: c.part || '', facts: JSON.parse(JSON.stringify(c.facts || {})), taps: JSON.parse(JSON.stringify(c.taps || [])),
+        config: JSON.parse(JSON.stringify(c.config || {})), clock: Number(c.clock || 0), events: JSON.parse(JSON.stringify(c.events || [])), scrollY: Number(c.scrollY || 0), liveClock: 0,
+      })
+      await renderArtboardContent(inst)
+      caseCount++
+      report(inst, '', inst.mainErrors || [])
+      if (inst.matrixEl) jobs.push({ inst, who: { title: inst.title, screenId: inst.screenId, nodeId: inst.nodeId, caseName: inst.caseName }, state: caseStateOf(inst), platform: platformOf(inst) })
+    }
+    Object.assign(inst, saved)
+    await renderArtboardContent(inst)
+  }
+  } finally {
+    checkingAll = false
+  }
+  for (let i = 0; i < jobs.length; i += 48) {
+    const batch = jobs.slice(i, i + 48)
+    const results = await Promise.all(batch.map((j) => matrixFor(j.inst, j.state, j.platform)))
+    batch.forEach((j, k) => {
+      for (const r of results[k]) if (r.issues.length) report(j.who, r.variant.tag, r.issues)
+    })
+  }
+  for (const inst of artboardInstances.values()) if (inst.rendered === true) runMatrix(inst)
+  return {
+    failures: out,
+    cases: caseCount,
+    variants: matrixVariants.map((v) => v.tag),
+    matrixRendered: matrixStats.rendered - stats0.rendered,
+    matrixCached: matrixStats.cached - stats0.cached,
+    ms: Math.round(performance.now() - t0),
+  }
+}
+window.__matchCanvasMatrixStats = matrixStats
+/** Resolves once every artboard on screen has drawn and its matrix is up to date (for scripts and timing). */
+window.__matchCanvasSettled = async () => {
+  for (let i = 0; i < 3; i++) {
+    await new Promise((r) => setTimeout(r, 120))
+    await Promise.all([...artboardInstances.values()].map((x) => x.matrixPromise))
   }
 }
 
@@ -546,15 +796,15 @@ let rebuildSeq = 0
 
 async function createArtboardElement(spec) {
   const isFragment = spec.kind === 'fragment-node' || spec.kind === 'fragment-part'
-  const fx = await loadFixture(spec.screenId)
+  const fx = fixtureCache.get(spec.screenId) || await loadFixture(spec.screenId)
   const allCases = fx.cases || []
   const matchingCases = spec.part && spec.kind === 'fragment-part'
     ? allCases.filter((c) => c.part === spec.part)
     : allCases
 
-  const initialCaseObj = spec.facts
+  const initialCaseObj = spec.state?.fixture || (spec.facts
     ? { name: 'fragment', facts: spec.facts, taps: spec.taps || [], config: spec.config || {}, part: spec.part || '' }
-    : (matchingCases.find((c) => c.name === spec.caseName) || matchingCases[0] || { name: 'default', facts: {}, taps: [] })
+    : (matchingCases.find((c) => c.name === spec.caseName) || matchingCases[0] || { name: 'default', facts: {}, taps: [] }))
 
   const inst = {
     id: spec.id,
@@ -601,8 +851,16 @@ async function createArtboardElement(spec) {
   const warnEl = document.createElement('span')
   warnEl.className = 'mc-warn-badge'
   warnEl.style.display = 'none'
-  meta.append(dot, title, warnEl)
+  const errEl = document.createElement('span')
+  errEl.className = 'mc-err-badge'
+  errEl.style.display = 'none'
+  meta.append(dot, title, errEl, warnEl)
   inst.warnEl = warnEl
+  inst.errEl = errEl
+  inst.fixedFacts = !!spec.facts
+  inst.fixedSpec = spec.facts ? { part: spec.part || '', facts: spec.facts, taps: spec.taps || [], config: spec.config || {}, clock: 0, events: [], scrollY: 0 } : null
+  inst.partFilter = spec.part && spec.kind === 'fragment-part' ? spec.part : ''
+  inst.isSubVariant = !!spec.isSubVariant
 
   if (spec.platformBadge) {
     const p = document.createElement('span')
@@ -624,6 +882,17 @@ async function createArtboardElement(spec) {
 
   const ctrls = document.createElement('div')
   ctrls.className = 'mc-ab-controls'
+  if (isFragment) {
+    const context = document.createElement('button')
+    context.className = 'mc-ab-btn'
+    context.textContent = 'In context'
+    context.onclick = e => {
+      e.stopPropagation()
+      changeSection('states', { screen: inst.screenId, case: inst.nodeId ? spec.id : inst.caseName,
+        platform: platformOf(inst), theme: inst.overrideTheme || view.theme })
+    }
+    ctrls.append(context)
+  }
   if (!spec.facts && matchingCases.length > 1 && !spec.isSubVariant && !fansOut(spec)) {
     const sel = document.createElement('select')
     sel.className = 'mc-ab-case'
@@ -749,6 +1018,13 @@ async function createArtboardElement(spec) {
   canvasBox.append(overlay)
 
   wrap.append(head, canvasBox)
+  if (matrixVariants.length && spec.matrix !== false) {
+    const mx = document.createElement('div')
+    mx.className = 'mc-matrix'
+    mx.innerHTML = `<div class="mc-mx-status">${matrixVariants.map((v) => v.tag).join(' · ')}…</div>`
+    wrap.append(mx)
+    inst.matrixEl = mx
+  }
   wrap.addEventListener('pointerdown', () => selectArtboard(inst.id))
 
   inst.el = wrap
@@ -757,12 +1033,358 @@ async function createArtboardElement(spec) {
   inst.mountFoot = footEl
 
   artboardInstances.set(inst.id, inst)
+  inst.overlay = overlay
   commentsCtrl.registerOverlay(inst.id, overlay, canvasBox)
 
   return wrap
 }
 
+// States use ordinary Canvas artboards. Only the visible batch is mounted.
+const stateBatch = 48
+let stateRows = [], filteredStates = [], stateStart = 0, stateFocus = false
+let previousTheme = 'light', stateTheme = 'both'
+const stateMode = () => view.section === 'states'
+
+// Only settled, untouched thumbnails are reusable. Focused sessions own their
+// mutable facts, taps and scroll position and are always created from scratch.
+const thumbnails = new Map()
+const previewHosts = new Map()
+let searchTimer
+const stateIndex = new WeakMap()
+
+// Search immutable labels, never the rendered phones. Replacing the fixture
+// array on live reload invalidates both the index and its query results.
+function matchingStates() {
+  let index = stateIndex.get(stateRows)
+  if (!index) {
+    const entries = stateRows.map(row => ({
+      label: [row.id, row.part, row.name].join(' ').toLowerCase(),
+      ios: { ...row, platform: 'ios' }, android: { ...row, platform: 'android' },
+    }))
+    index = { entries, queries: new Map() }
+    stateIndex.set(stateRows, index)
+  }
+  const query = view.search.toLowerCase().trim().replace(/\s+/g, ' ')
+  const key = [view.theme, view.platform, query].join('|')
+  if (index.queries.has(key)) return index.queries.get(key)
+  const terms = query.split(' ')
+  const results = []
+  for (const entry of index.entries) {
+    if (view.theme !== 'both' && entry.ios.mode !== view.theme) continue
+    if (!terms.every(term => entry.label.includes(term))) continue
+    if (view.platform !== 'android') results.push(entry.ios)
+    if (view.platform !== 'ios') results.push(entry.android)
+  }
+  index.queries.set(key, results)
+  if (index.queries.size > 64) index.queries.delete(index.queries.keys().next().value)
+  return results
+}
+
+function applySearch() {
+  clearTimeout(searchTimer)
+  searchTimer = null
+  if (!stateMode()) return rebuildStage({ reframe: true })
+  if (!stateRows.length || stateFocus || stateStart) return showStates()
+  const results = matchingStates()
+  // Refining a query commonly leaves the whole first page unchanged.
+  const samePage = stageEl.querySelector('.mc-state-overview') &&
+    Math.min(stateBatch, results.length) === Math.min(stateBatch, filteredStates.length) &&
+    results.slice(0, stateBatch).every((row, i) => filteredStates[i] === row)
+  if (!samePage) return showStates()
+  scheduleVisibilityCheck()
+  filteredStates = results
+  updateStateRange(Math.min(stateBatch, results.length))
+  updateStateURL(results[0])
+}
+
+function updateStateRange(size) {
+  $('state-grid').hidden = !stateFocus
+  $('state-prev').disabled = !stateStart
+  $('state-next').disabled = stateStart + size >= filteredStates.length
+  const range = stateFocus ? stateStart + 1 : (stateStart + 1) + '–' + (stateStart + size)
+  $('state-count').textContent = size ? range + ' / ' + filteredStates.length : '0 states'
+}
+
+let thumbnailRows, thumbnailSettings, gridPosition
+const pendingScreens = new WeakMap()
+function clearStage() {
+  clearTimeout(warmTimer)
+  warmTimer = null
+  for (const [id, inst] of artboardInstances) {
+    if (inst.cacheable && inst.settled) {
+      // Do not let one retained phone keep its entire detached grid alive.
+      inst.el.remove()
+      inst.el.onclick = inst.el.onkeydown = null
+      thumbnails.set(id, inst)
+      if (thumbnails.size > 2 * stateBatch) thumbnails.delete(thumbnails.keys().next().value)
+    }
+    clearLiveTimer(inst)
+    commentsCtrl.unregisterOverlay(id)
+    renderErrors.delete(id)
+  }
+  artboardInstances.clear()
+  stageEl.replaceChildren()
+  updateErrorPill()
+  if (!stateMode()) {
+    thumbnails.clear()
+    previewHosts.clear()
+  }
+}
+
+function changeSection(section, target) {
+  clearTimeout(searchTimer)
+  searchTimer = null
+  const entering = section === 'states'
+  if (entering !== stateMode()) {
+    if (entering) previousTheme = view.theme
+    else stateTheme = view.theme
+    view.theme = entering ? (target?.theme === 'cockpit' ? 'dark' : target?.theme || stateTheme) : previousTheme
+    $('ctrl-theme').value = view.theme
+    $('ctrl-theme').querySelector('[value="both"]').hidden = !entering
+    $('ctrl-theme').querySelector('[value="cockpit"]').hidden = entering
+    $('state-pages').hidden = !entering
+    view.scale = .62
+    view.selectedId = null
+    if (!entering) {
+      history.replaceState(null, '', '/')
+      setStatus(workspace.project.totalCases + ' cases')
+    }
+  }
+  view.section = section
+  document.querySelectorAll('[data-section]').forEach(b => b.classList.toggle('active', b.dataset.section === section))
+  if (target) {
+    if (!target.keepSearch) view.search = $('search').value = ''
+    view.platform = $('ctrl-platform').value = target.platform
+  }
+  if (entering) return showStates(target)
+  return rebuildStage({ reframe: true })
+}
+
+async function showStates(target = null) {
+  gridPosition = null
+  const seq = ++rebuildSeq
+  try {
+    if (!stateRows.length) {
+      setStatus('Loading states…', 'building')
+      // Typing during startup shares a single load. Rebuilds replace the row
+      // array, so an earlier request cannot supply the next revision.
+      const revision = stateRows
+      if (!pendingScreens.has(revision)) {
+        const loading = Promise.all(workspace.screens.map(async ({ id }) => {
+          const [bundle, fx] = await Promise.all([loadBundle(id), loadFixture(id)])
+          if (!fx.cases?.length) throw Error('Missing fixture cases for ' + id)
+          return { id, bundle, cases: fx.cases }
+        }))
+        pendingScreens.set(revision, loading.finally(() => pendingScreens.delete(revision)))
+      }
+      const screens = await pendingScreens.get(revision)
+      if (seq !== rebuildSeq) return
+      stateRows = listStates({ screens, fragments: workspace.fragments.filter(f => f.nodeId) })
+    }
+    filteredStates = matchingStates()
+    stateStart = target ? filteredStates.findIndex(r => r.id === target.screen && r.name === target.case &&
+      (!target.mode || target.mode === r.mode) && (!target.lane || target.lane === r.platform)) : 0
+    stateFocus = stateStart >= 0 && !!target
+    if (stateStart < 0) { stateStart = 0; throw Error('Fragment case not found') }
+    return await paintStates()
+  } catch (error) {
+    if (seq === rebuildSeq && stateMode()) setStatus(error.message, 'error')
+    return { error: error.message }
+  }
+}
+
+function refreshStates() {
+  const current = stateFocus && filteredStates[stateStart]
+  return showStates(current ? { screen: current.id, case: current.name,
+    mode: view.theme === 'both' ? current.mode : view.theme,
+    lane: view.platform === 'both' ? current.platform : view.platform } : null)
+}
+
+function drawState(inst, batch = false, hosts) {
+  const preset = DEVICE_PRESETS[view.device]
+  inst.rendered = true
+  if (!batch) inst.cacheable = false
+  try {
+    const result = renderState(inst, { view, preset, catalog, rows: stateRows, hosts,
+      rtl: localesMeta.find(l => l.code === view.locale)?.dir === 'rtl',
+      onTap(action, arg = '') {
+        if (!stateFocus || view.tool !== 'interact') return
+        inst.taps.push([action, arg])
+        drawState(inst)
+      },
+    })
+    inst.runMeasures = result.runMeasures
+    inst.warningsPromise = result.warningsPromise.then(warnings => {
+      inst.layoutWarnings = warnings
+      inst.warnEl.textContent = '⚠ ' + warnings.length
+      inst.warnEl.title = warnings.map(w => w.msg).join('\n')
+      inst.warnEl.style.display = warnings.length ? '' : 'none'
+    })
+    inst.mainErrors = batch ? [] : auditRendered(inst)
+  } catch (error) {
+    inst.mainErrors = [error.message]
+    inst.mountBody.textContent = error.message
+  }
+  if (!batch) setArtboardErrors(inst)
+  if (view.selectedId === inst.id) syncInspector(inst)
+}
+
+function layoutStates() {
+  const grid = stageEl.querySelector('.mc-state-grid')
+  if (!grid?.children.length) return
+  const available = window.innerWidth - ($('comments-drawer').hidden && $('inspector-drawer').hidden ? 0 : 348)
+  const columns = Math.min(grid.children.length, Math.max(1, Math.floor(available / 215)))
+  grid.style.setProperty('--columns', columns)
+  if (stateFocus) focusArtboard(grid.firstElementChild.dataset.artboardId)
+  else {
+    view.scale = Math.max(.14, Math.min(.68, (available - 76) / ((view.width + 58) * columns - 36)))
+    view.x = (available - grid.offsetWidth * view.scale) / 2 - 140 * view.scale
+    view.y = (window.innerWidth <= 1360 ? 122 : 78) - 120 * view.scale
+    applyTransform()
+  }
+}
+
+window.addEventListener('resize', layoutStates)
+const drawerObserver = new MutationObserver(layoutStates)
+for (const id of ['comments-drawer', 'inspector-drawer']) {
+  drawerObserver.observe($(id), { attributeFilter: ['hidden'] })
+}
+
+function updateStateURL(row) {
+  const params = new URLSearchParams({ platform: view.platform, theme: view.theme })
+  if (view.search) params.set('q', view.search)
+  if (view.big) params.set('big', '1')
+  if (stateFocus) {
+    for (const [key, value] of Object.entries({ focus: '1', screen: row.id, case: row.name, mode: row.mode, lane: row.platform })) {
+      params.set(key, value)
+    }
+  }
+  history.replaceState(null, '', '/states?' + params)
+}
+
+async function paintStates(exhaustive = false) {
+  const seq = ++rebuildSeq
+  const started = performance.now()
+  const batch = filteredStates.slice(stateStart, stateStart + (stateFocus ? 1 : stateBatch))
+  clearStage()
+  const settings = [view.device, view.platform, view.locale, view.big, view.parity, catalogRev].join('|')
+  if (exhaustive || thumbnailRows !== stateRows || thumbnailSettings !== settings) {
+    thumbnails.clear()
+    previewHosts.clear()
+    thumbnailRows = stateRows
+    thumbnailSettings = settings
+  }
+  updateStateRange(batch.length)
+  updateStateURL(batch[0])
+  if (!batch.length) { setStatus('No matching states'); return }
+  const grid = document.createElement('div')
+  grid.className = stateFocus || exhaustive ? 'mc-state-grid' : 'mc-state-grid mc-state-overview'
+  grid.style.setProperty('--board-width', (view.width + 22) + 'px')
+  const instances = []
+  for (const [index, row] of batch.entries()) {
+    const id = ['state', row.id, row.name, row.mode, row.platform].join('::')
+    const label = [row.id, row.part, row.name].filter(Boolean).join(' · ').replaceAll('_', ' ')
+    const cached = !stateFocus && thumbnails.get(id)
+    if (cached) {
+      thumbnails.delete(id)
+      artboardInstances.set(id, cached)
+      commentsCtrl.registerOverlay(id, cached.overlay, cached.overlay.parentElement)
+      cached.el.classList.toggle('selected', view.selectedId === id)
+      if (cached.mainErrors.length) setArtboardErrors(cached)
+    }
+    const el = cached ? cached.el : await createArtboardElement({ id, screenId: row.id, title: label, kind: 'state',
+      state: row, part: row.part, caseName: row.name, nodeId: row.nodeId,
+      overrideTheme: row.mode, overridePlatform: row.platform, isSubVariant: true, matrix: false,
+      platformBadge: (view.platform === 'both' ? row.platform + ' · ' : '') + row.mode })
+    if (seq !== rebuildSeq) return
+    const inst = artboardInstances.get(id)
+    inst.state = row
+    inst.mountBody.className = 'mc-state-body'
+    inst.cacheable = !stateFocus && !exhaustive
+    inst.rendered = !!cached
+    inst.rootEl.style.width = view.width + 'px'
+    inst.rootEl.style.height = view.height + 'px'
+    el.title = label
+    if (!stateFocus) {
+      el.tabIndex = 0
+      const focus = () => {
+        if (view.tool !== 'interact' || spaceHeld || zHeld) return
+        gridPosition = { start: stateStart, x: view.x, y: view.y, scale: view.scale,
+          width: innerWidth, height: innerHeight }
+        stateStart += index
+        stateFocus = true
+        paintStates()
+      }
+      el.onclick = focus
+      el.onkeydown = e => { if (e.key === 'Enter') focus() }
+    }
+    grid.append(el)
+    instances.push(inst)
+  }
+  stageEl.append(grid)
+  layoutStates()
+  if (!stateFocus && gridPosition) {
+    const { start, x, y, scale, width, height } = gridPosition
+    gridPosition = null
+    if (stateStart === start && width === innerWidth && height === innerHeight) {
+      Object.assign(view, { x, y, scale })
+      applyTransform()
+    }
+  }
+  if (!exhaustive && !stateFocus) {
+    setStatus(batch.length + ' states' + (renderErrors.size ? ' · ' + renderErrors.size + ' issues' : ''), renderErrors.size ? 'error' : 'ok')
+    mountVisibleArtboards()
+    return
+  }
+  return renderStateBatch(instances, seq, started)
+}
+
+async function renderStateBatch(instances, seq, started, warming = false) {
+  const hosts = instances[0]?.cacheable ? previewHosts : new Map()
+  for (const inst of instances) drawState(inst, true, hosts)
+  await settleStates(instances)
+  if (seq !== rebuildSeq) return
+  const failures = [], warnings = []
+  for (const inst of instances) {
+    inst.settled = true
+    inst.mainErrors.push(...auditRendered(inst))
+    if (inst.mainErrors.length) setArtboardErrors(inst)
+    const label = [inst.title, inst.overrideTheme, inst.overridePlatform].join(' · ')
+    for (const message of inst.mainErrors) failures.push({ label, message })
+    if (inst.layoutWarnings.length) warnings.push({ label, messages: inst.layoutWarnings.map(w => w.msg) })
+  }
+  if (warming) return
+  const ms = Math.round(performance.now() - started)
+  const count = artboardInstances.size
+  const issues = renderErrors.size
+  setStatus(count + (stateFocus ? ' state' : ' states') + ' · ' + ms + ' ms' + (issues ? ' · ' + issues + ' issues' : ''), issues ? 'error' : 'ok')
+  return { failures, warnings, ms }
+}
+
+function stepStates(direction) {
+  const next = stateStart + direction * (stateFocus ? 1 : stateBatch)
+  if (next < 0 || next >= filteredStates.length) return
+  stateStart = next
+  paintStates()
+}
+
+async function checkStates(first) {
+  if (first?.error) throw Error(first.error)
+  if (!filteredStates.length) throw Error('No matching states')
+  stateFocus = false
+  const result = { states: filteredStates.length, failures: [], warnings: [], renderMs: 0 }
+  for (let i = 0; i < filteredStates.length; i += stateBatch) {
+    stateStart = i
+    const batch = await paintStates(true)
+    result.failures.push(...batch.failures)
+    result.warnings.push(...batch.warnings)
+    result.renderMs += batch.ms
+  }
+  return result
+}
+
 async function rebuildStage({ reframe = false } = {}) {
+  if (stateMode()) return refreshStates()
   const mySeq = ++rebuildSeq
   const q = view.search.trim().toLowerCase()
   const items = [
@@ -777,9 +1399,7 @@ async function rebuildStage({ reframe = false } = {}) {
   await Promise.all(neededScreens.map((id) => loadFixture(id).catch(() => ({ cases: [] }))))
   if (mySeq !== rebuildSeq) return
 
-  for (const id of artboardInstances.keys()) commentsCtrl.unregisterOverlay(id)
-  artboardInstances.clear()
-  stageEl.replaceChildren()
+  clearStage()
 
   for (const group of workspace.groups) {
     if (view.section !== 'all' && group.section !== view.section) continue
@@ -876,6 +1496,7 @@ async function rebuildStage({ reframe = false } = {}) {
             overrideTheme: m.overrideTheme,
             overridePlatform: m.overridePlatform,
             isSubVariant: true,
+            matrix: false,
           })
           strip.append(sub)
         }
@@ -919,6 +1540,7 @@ async function loadNativeParity(inst, screen) {
         lanes: view.platform === 'both' ? ['ios', 'android'] : [view.platform],
         items: [{ name: `${inst.screenId}-${inst.caseName || 'live'}`, screen }],
         opts,
+        lanes: ['ios', 'android'],
       }),
     })
     const data = await res.json()
@@ -961,6 +1583,7 @@ async function loadNativeParity(inst, screen) {
 }
 
 function rerenderVisibleArtboards() {
+  if (stateMode()) return refreshStates()
   for (const inst of artboardInstances.values()) {
     if (inst.rendered === true) renderArtboardContent(inst)
   }
@@ -1088,13 +1711,18 @@ function connectEvents() {
     } else if (msg.type === 'bundles_rebuilt') {
       if (!msg.ok) return setStatus(`JSX build failed: ${msg.error}`, 'error')
       bundleCache.clear()
+      bundleGen++
+      stateRows = []
       rerenderVisibleArtboards()
       setStatus(`rebuilt in ${msg.ms} ms`, 'ok')
     } else if (msg.type === 'fixture') {
       fixtureCache.delete(msg.screenId)
+      stateRows = []
+      if (stateMode()) return refreshStates()
       for (const inst of artboardInstances.values()) {
         if (inst.screenId === msg.screenId && inst.rendered === true) {
           const fx = await loadFixture(msg.screenId)
+          inst.allCases = inst.partFilter ? (fx.cases || []).filter((c) => c.part === inst.partFilter) : (fx.cases || [])
           const updated = (fx.cases || []).find((c) => c.name === inst.caseName)
           if (updated && !inst.nodeId) {
             inst.facts = JSON.parse(JSON.stringify(updated.facts || {}))
@@ -1112,6 +1740,7 @@ function connectEvents() {
     } else if (msg.type === 'catalog') {
       const cat = await fetch('/api/catalog?t=' + Date.now()).then((r) => r.json())
       catalog = cat.strings || {}
+      catalogRev++
       rerenderVisibleArtboards()
       setStatus('i18n catalog reloaded')
     } else if (msg.type === 'comment') {
@@ -1195,6 +1824,7 @@ async function init() {
   catalog = cat.strings || {}
   localesMeta = Array.isArray(locs) ? locs : []
   emergencyNumbersRaw = em
+  matrixVariants = resolveMatrixVariants(ws.matrix, localesMeta)
 
   try {
     const fonts = await fetch('/api/fonts').then((r) => r.json())
@@ -1218,18 +1848,36 @@ async function init() {
   if (params.get('big') === '1') view.big = $('ctrl-big').checked = true
   // Wire toolbar controls
   for (const btn of document.querySelectorAll('[data-tool]')) {
+    btn.setAttribute('aria-label', btn.textContent.trim())
     btn.onclick = () => setTool(btn.dataset.tool)
   }
   for (const btn of document.querySelectorAll('[data-section]')) {
-    btn.onclick = () => {
-      view.section = btn.dataset.section
-      document.querySelectorAll('[data-section]').forEach((b) => b.classList.toggle('active', b === btn))
-      rebuildStage({ reframe: true })
-    }
+    btn.onclick = () => changeSection(btn.dataset.section)
   }
-  $('search').oninput = () => {
-    view.search = $('search').value
-    rebuildStage({ reframe: true })
+  $('state-prev').onclick = () => stepStates(-1)
+  $('state-next').onclick = () => stepStates(1)
+  $('state-grid').onclick = () => {
+    stateFocus = false
+    stateStart -= stateStart % stateBatch
+    paintStates()
+  }
+  const search = $('search')
+  search.oninput = event => {
+    clearTimeout(searchTimer)
+    searchTimer = null
+    if (event.isComposing) return
+    view.search = search.value
+    // Input feedback must make the next paint even on a heavy map grid.
+    // Only replay fixtures after a pause, or immediately on Enter.
+    if (stateMode() && stateRows.length) {
+      const count = matchingStates().length
+      $('state-count').textContent = count + (count === 1 ? ' match' : ' matches')
+    }
+    searchTimer = setTimeout(applySearch, 130)
+  }
+  search.oncompositionend = () => search.oninput({ isComposing: false })
+  search.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && searchTimer) applySearch()
   }
 
   $('ctrl-platform').onchange = () => {
@@ -1329,6 +1977,8 @@ async function init() {
     const r = await fetch('/api/rebuild', { method: 'POST' }).then((x) => x.json())
     if (!r.ok) return setStatus(`Build error: ${r.error}`, 'error')
     bundleCache.clear()
+    bundleGen++
+    stateRows = []
     rerenderVisibleArtboards()
     setStatus(`rebuilt in ${r.ms} ms`)
   }
@@ -1339,10 +1989,22 @@ async function init() {
   $('zoom-fit').onclick = fitAll
   $('zoom-focus').onclick = () => view.selectedId && focusArtboard(view.selectedId)
 
-  await rebuildStage()
+  let first
+  if (location.pathname === '/states') {
+    view.search = $('search').value = params.get('q') || ''
+    view.platform = $('ctrl-platform').value = ['android', 'both'].includes(params.get('platform')) ? params.get('platform') : 'ios'
+    stateTheme = ['light', 'dark'].includes(params.get('theme')) ? params.get('theme') : 'both'
+    first = await changeSection('states', params.has('focus') ? {
+      screen: params.get('screen'), case: params.get('case'), platform: view.platform, theme: stateTheme,
+      mode: params.get('mode'), lane: params.get('lane'), keepSearch: true,
+    } : null)
+  } else await rebuildStage()
   await commentsCtrl.refresh()
   applyTransform()
   connectEvents()
+  return first
 }
 
-init().catch((e) => setStatus(`Init failed: ${e.message}`, 'error'))
+const ready = init()
+ready.catch(e => setStatus('Init failed: ' + e.message, 'error'))
+window.checkAll = async () => checkStates(await ready)

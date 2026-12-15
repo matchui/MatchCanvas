@@ -49,6 +49,41 @@ with `MATCH_DEV_ANDROID_RUNNER="$PWD/scripts/build-android-sailbox.sh" node ../M
 This sends build inputs and selected fixture data to the box. The browser-only
 preview runs locally and needs no Sailbox.
 
+### UI states
+
+Open **States** in the toolbar or **In context** on a fragment. Search by screen,
+part or case. Select a preview, use the arrow keys to move and Escape to return.
+Named fragments are outlined inside their full screen. Hover a triangle for warnings.
+
+```sh
+node src/check.mjs --project ../onlytrails --states
+node src/check.mjs --project ../onlytrails --states --platform android --filter radio --details
+node --test src/state-cases.test.mjs
+```
+
+Canvas groups previews into pages of 48. Search updates the match count while
+you type and applies the filter after 130 ms or on Enter. Canvas draws visible
+phones first, prepares nearby rows in the background and retains up to 96
+recent thumbnails. Error badges cover rendered previews only.
+
+The overview keeps the glass gradients and skips live backdrop blur. Opening a
+phone starts a fresh interactive session with full effects. Escape restores the
+grid position. Changes to fixtures, bundles, translations or device settings
+invalidate rendered previews.
+
+The headless check bypasses the thumbnail cache and renders every matching
+fixture and named fragment at 390 × 844 in one Chrome tab. It checks light and
+dark mode unless a screen forces a scheme. It fails on replay errors, missing
+fragments, missing text or icons, horizontal overflow, JS exceptions and empty
+selections. Layout warnings are advisory. Use `--details` for the affected cases.
+
+A project can supply `match-canvas.context.mjs` in its root. Its optional
+`companions(id, part)` returns sibling part names to read from the same session.
+Export `compose({ id, part, screen, parts }, { draw, host, over, map, shade, phone })`
+to lay out layers. For example, call `map()` then `draw(screen, 'sheet')`, or call
+`over(host('profile', 'signed_in'))` for a sheet over a named case. Without this
+module Canvas draws the complete fixture screen.
+
 ### Hot Reload
 The server watches:
 - `<project>/match-screens/screens/**` → automatically rebuilds JSX bundles and broadcasts `bundles_rebuilt` over SSE.

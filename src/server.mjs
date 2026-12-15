@@ -33,6 +33,7 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
   '.woff2': 'font/woff2',
   '.otf': 'font/otf',
@@ -345,8 +346,23 @@ const server = http.createServer(async (req, res) => {
       return req.on('close', () => sseClients.delete(res))
     }
 
+    if (pathname === '/api/state-context.js') {
+      const file = path.join(project.projectRoot, 'match-canvas.context.mjs')
+      res.writeHead(200, { 'content-type': MIME['.js'], 'cache-control': 'no-store' })
+      return res.end(fs.existsSync(file) ? fs.readFileSync(file) : 'export {}')
+    }
     if (pathname === '/api/workspace') {
       return sendJson(res, 200, project.buildWorkspaceIndex())
+    }
+
+    // The project's icon table (schema iconGlyphs: name → SF Symbol), as its native apps draw icons.
+    if (pathname === '/api/icon-glyphs') {
+      let glyphs = {}
+      try {
+        const g = JSON.parse(fs.readFileSync(project.schemaPath, 'utf8')).iconGlyphs || []
+        glyphs = Object.fromEntries(g.filter((x) => x.name && x.sf).map((x) => [x.name, x.sf]))
+      } catch {}
+      return sendJson(res, 200, glyphs)
     }
 
     if (pathname === '/api/catalog') {
@@ -527,7 +543,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ── MatchCanvas static UI ───────────────────────────────────────────
-    const rel = pathname === '/' ? 'index.html' : pathname.slice(1)
+    const rel = pathname === '/' || pathname === '/states' ? 'index.html' : pathname.slice(1)
     const safeRel = path.normalize(rel).replace(/^(\.\.[/\\])+/, '')
     const filePath = path.join(uiDir, safeRel)
     if (filePath.startsWith(uiDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {

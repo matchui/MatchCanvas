@@ -8,7 +8,8 @@
   "scripts": {
     "start": "node src/server.mjs",
     "dev": "node src/server.mjs",
-    "start:bun": "bun src/server.mjs"
+    "start:bun": "bun src/server.mjs",
+    "check": "node src/check.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

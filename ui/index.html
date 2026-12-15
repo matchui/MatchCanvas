@@ -52,6 +52,7 @@
       <button type="button" class="mc-seg-btn active" data-section="all">All</button>
       <button type="button" class="mc-seg-btn" data-section="screens">Screens</button>
       <button type="button" class="mc-seg-btn" data-section="fragments">Fragments</button>
+      <button type="button" class="mc-seg-btn" data-section="states">States</button>
     </div>
 
     <div class="mc-search-wrap">
@@ -68,6 +69,7 @@
       <option value="both">iOS + Android</option>
     </select>
     <select id="ctrl-theme" title="Match palette">
+      <option value="both" hidden>Light + Dark</option>
       <option value="light">Light</option>
       <option value="dark">Dark</option>
       <option value="cockpit">Cockpit</option>
@@ -114,6 +116,13 @@
     <span id="status-text" class="mc-muted">initializing canvas</span>
     <button id="btn-rebuild" type="button" class="mc-mini-btn" title="Rebuild Match JSX bundles">Rebuild</button>
   </div>
+
+  <nav id="state-pages" class="mc-pill" aria-label="State navigation" hidden>
+    <button id="state-prev" class="mc-mini-btn" aria-label="Previous states">←</button>
+    <span id="state-count" class="mc-mono"></span>
+    <button id="state-next" class="mc-mini-btn" aria-label="Next states">→</button>
+    <button id="state-grid" class="mc-mini-btn" hidden>Grid · Esc</button>
+  </nav>
 
   <!-- Bottom-Right Zoom & Fit Pill -->
   <div class="mc-pill mc-bottom-right">

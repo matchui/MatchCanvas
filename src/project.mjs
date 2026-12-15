@@ -384,6 +384,10 @@ export function loadProject(projectRootArg) {
       groups,
       screens,
       fragments: [...nodeFragments, ...partFragments],
+      // Long-text matrix variants drawn under every case (ui/matrix.js). Absent: the fast loop's
+      // `match-dev fast --matrix` set (en, dark, de, th, w320, big); false turns it off;
+      // [{ tag, locale, theme, width, big }] replaces it.
+      matrix: canvasOverrides.matrix ?? null,
     }
   }
 
