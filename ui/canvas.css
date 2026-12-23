@@ -1357,6 +1357,8 @@ body {
 
 /* Hundreds of live backdrop filters resample the moving map on every pan.
    Keep glass gradients and edges in the overview. Focus and audits use full glass. */
+.mc-state-overview,
+.mc-matrix { --m-glass-live: off; }
 .mc-state-overview .match-root[data-platform="ios"] .m-glass {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
