@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Match Canvas · Native snapshots</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101216;color:#f4f5fa;font:14px system-ui}
+header{display:flex;gap:18px;align-items:center;flex-wrap:wrap;background:#1b1d23;border-bottom:1px solid #343741;padding:14px 20px}
+a{color:#90c5ff}header a{margin-right:auto}select,button{font:inherit;background:#292e37;color:inherit;border:1px solid #3a404d;border-radius:8px;padding:5px 10px;max-width:100%}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(520px,100%),1fr));gap:14px;padding:16px}
+figure{margin:0;min-width:0}figcaption{padding:6px 0 12px;color:#bdc4d3}img{display:block;max-width:100%;height:auto}
+section{overflow:auto;border-radius:10px;max-height:calc(100vh - 160px)}.pixels img{max-width:none}
+</style>
+<header><a href="/">Match Canvas</a><strong>Native snapshots</strong>
+<select id="left" aria-label="First snapshot"></select><select id="right" aria-label="Second snapshot"></select>
+<label><input type="checkbox" id="zoom"> Actual pixels</label><button id="refresh">Refresh</button></header>
+<main></main>
+<script type="module">
+const main=document.querySelector('main')
+const sides=[document.querySelector('#left'),document.querySelector('#right')]
+function render(){
+  main.replaceChildren()
+  for(const side of sides){
+    if(!side.value) continue
+    const figure=document.createElement('figure'), caption=document.createElement('figcaption')
+    const area=document.createElement('section'),image=new Image()
+    image.alt=side.value
+    image.onload=()=>{caption.textContent=side.value+'  ·  '+image.naturalWidth+' × '+image.naturalHeight}
+    image.onerror=()=>{caption.textContent='Could not load '+side.value}
+    image.src='/api/snapshots/'+encodeURIComponent(side.value)
+    area.append(image)
+    figure.append(caption,area)
+    main.append(figure)
+  }
+}
+async function update(){
+  const files=await (await fetch('/api/snapshots')).json()
+  sides.forEach((side,i)=>{
+    const previous=side.value
+    side.replaceChildren(new Option('None',''),...files.map(name=>new Option(name,name)))
+    side.value=files.includes(previous)?previous:files[i]||''
+    side.onchange=render
+  })
+  render()
+  if(!files.length)main.textContent='Add PNG captures to the project’s snapshots folder and refresh.'
+}
+document.querySelector('#zoom').onchange=e=>main.classList.toggle('pixels',e.target.checked)
+document.querySelector('#refresh').onclick=update
+update()
+</script>
+</html>

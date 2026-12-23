@@ -111,3 +111,13 @@ node match/bin/match.mjs jsx                                  # build JSX bundle
 node match/bin/match.mjs dev fast <screen> --dark --platform ios   # headless web PNG + audit
 node match/bin/match.mjs dev shot <screen> --dark --ios            # native UIKit PNG
 ```
+
+In the project context module, export an optional `palettes` object such as
+`{ light: { land: '#fffaf0' }, dark: { land: '#152220' } }`. Use
+`var(--land)` in the composed DOM or SVG. **States → Colors** edits the
+six-digit hex colors live across all visible cases of each appearance.
+Reset restores project defaults. Export JSON saves a draft before reload.
+
+### Native snapshot comparison
+
+Place PNGs captured by a native host in the project's `.match-canvas/snapshots/` and visit `/snapshots`. Select two captures or choose None for a single view. Actual pixels toggles full-resolution inspection. Refresh picks up new files. The local server exposes these images to anyone with access to the server, so keep the default loopback binding when reviewing private work.

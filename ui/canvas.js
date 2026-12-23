@@ -1,5 +1,5 @@
 import { listStates } from './state-cases.js'
-import { renderState, settleStates } from './states.js'
+import { renderState, settleStates, setupPaletteEditor } from './states.js'
 import { replay, findNodeById } from './replay.js'
 import { renderMatchScreen } from '/match/renderer.js'
 import { createCommentsController } from './comments-ui.js'
@@ -1143,6 +1143,8 @@ function changeSection(section, target) {
     $('ctrl-theme').querySelector('[value="both"]').hidden = !entering
     $('ctrl-theme').querySelector('[value="cockpit"]').hidden = entering
     $('state-pages').hidden = !entering
+    if (entering && !document.getElementById('palette-editor')) setupPaletteEditor($('edit-palette'))
+    if (!entering) document.getElementById('palette-editor')?.hidePopover()
     view.scale = .62
     view.selectedId = null
     if (!entering) {

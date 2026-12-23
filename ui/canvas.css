@@ -1363,3 +1363,18 @@ body {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+
+.mc-palettes {
+  inset:auto 16px 72px auto; margin:0; border:1px solid #414647; border-radius:16px;
+  padding:18px; color:#eee; background:#202324; box-shadow:0 8px 40px #0004;
+  max-height:75vh; font:14px system-ui;
+}
+.mc-palettes form { display:flex; gap:24px; margin-bottom:16px; }
+.mc-swatches { font-weight:650; text-transform:capitalize; }
+.mc-swatches label { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:6px; font-weight:400; }
+.mc-swatches input[type=color] { padding:0; border:none; width:36px; height:26px; background:none; cursor:pointer; }
+.mc-palettes a { color:inherit; margin-left:20px; }
+.mc-swatches { display:grid; grid-template-columns:1fr auto; align-items:center; gap:5px 8px; }
+.mc-swatches label { grid-column:1; margin:0; }
+.mc-swatches input[type=text] { width:66px; font:13px monospace; color:inherit; background:#1115; padding:5px; border:1px solid #fff2; border-radius:5px; }
+@media (max-width:540px) { .mc-palettes form { flex-direction:column; } }

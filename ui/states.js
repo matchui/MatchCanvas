@@ -42,6 +42,7 @@ export function renderState(inst, { view, preset, catalog, rows, hosts, rtl, onT
   inst.rootEl.style.height = preset.h + 'px'
   inst.bezelEl.dataset.device = preset.kind
   phone.replaceChildren()
+  phone.dataset.palette = mode
   const renders = []
   function draw(s, placement = 'page') {
     const layer = add(phone, 'surface ' + placement)
@@ -105,4 +106,63 @@ export async function settleStates(instances) {
       if (el.scrollWidth > el.clientWidth + 1) inst.mainErrors.push('Content overflow ' + el.scrollWidth + '/' + el.clientWidth)
     }
   }
+}
+
+// Scope edits to one appearance and keep them alive across fixture replays.
+export function setupPaletteEditor(button) {
+  if (!context.palettes) return
+  button.hidden = false
+  const panel = add(document.body, 'mc-palettes')
+  panel.id = 'palette-editor'
+  panel.setAttribute('popover', 'auto')
+  const draft = structuredClone(context.palettes)
+  const style = document.createElement('style')
+  document.head.append(style)
+  function apply() {
+    style.textContent = Object.entries(draft).map(([mode, values]) =>
+      '.mc-state-body[data-palette="' + mode + '"] {' +
+      Object.entries(values).map(([key, value]) => '--' + key + ':' + value + ';').join('') + '}'
+    ).join('\n')
+  }
+  const form = document.createElement('form')
+  panel.append(form)
+  for (const [mode, values] of Object.entries(draft)) {
+    const column = add(form, 'mc-swatches')
+    column.textContent = mode
+    for (const [key, color] of Object.entries(values)) {
+      const label = document.createElement('label')
+      label.textContent = key
+      const input = document.createElement('input')
+      input.type = 'color'
+      input.defaultValue = color
+      const hex = document.createElement('input')
+      hex.type = 'text'
+      hex.maxLength = 7
+      hex.defaultValue = color
+      hex.setAttribute('aria-label', mode + ' ' + key + ' hex')
+      input.oninput = () => { hex.value = values[key] = input.value; apply() }
+      hex.oninput = () => {
+        if (!/^#[a-f0-9]{6}$/i.test(hex.value)) return
+        input.value = values[key] = hex.value
+        apply()
+      }
+      hex.onblur = () => { hex.value = values[key] }
+      label.append(input)
+      column.append(label, hex)
+    }
+  }
+  const reset = document.createElement('button')
+  reset.textContent = 'Reset'
+  reset.onclick = () => {
+    for (const mode in draft) Object.assign(draft[mode], context.palettes[mode])
+    form.reset()
+    apply()
+  }
+  const save = document.createElement('a')
+  save.textContent = 'Export JSON'
+  save.download = 'palettes.json'
+  save.href = '#'
+  save.onclick = () => { save.href = 'data:application/json,' + encodeURIComponent(JSON.stringify(draft, null, 2)) }
+  panel.append(reset, save)
+  apply()
 }

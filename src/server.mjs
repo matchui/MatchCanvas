@@ -2,6 +2,7 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { loadProject } from './project.mjs'
 import { createCommentStore } from './comments.mjs'
@@ -144,6 +145,46 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {}
 }
 
+let nativeOutRoot = path.join(project.projectRoot, '.match-dev', 'out')
+let apksimDefaultChecked = false
+
+async function loadMatchDev() {
+  if (!apksimDefaultChecked) {
+    apksimDefaultChecked = true
+    if (!process.env.MATCH_ANDROID_ENGINE && !process.env.MATCH_DEV_ANDROID_RUNNER) {
+      if (spawnSync('which', ['apksim'], { encoding: 'utf8' }).status === 0) {
+        process.env.MATCH_ANDROID_ENGINE = 'apksim'
+      }
+    }
+  }
+  const candidates = [
+    ...(process.env.MATCH_ROOT ? [path.join(process.env.MATCH_ROOT, 'packages', 'dev', 'match-dev.mjs')] : []),
+    path.resolve(project.webRendererDir, '..', 'match-dev.mjs'),
+  ]
+  const devEntry = candidates.find((p) => fs.existsSync(p))
+  if (!devEntry) throw new Error('match-dev.mjs native render harness not found in this project')
+  const prevCwd = process.cwd()
+  try {
+    process.chdir(project.projectRoot)
+    const mod = await import('file://' + devEntry)
+    nativeOutRoot = path.join(mod.work, 'out')
+    return mod
+  } finally {
+    process.chdir(prevCwd)
+  }
+}
+
+async function runNativeRender(items, renderOpts, lanes = ['ios', 'android']) {
+  const mod = await loadMatchDev()
+  const prevCwd = process.cwd()
+  try {
+    process.chdir(project.projectRoot)
+    return await mod.render(items, renderOpts, lanes)
+  } finally {
+    process.chdir(prevCwd)
+  }
+}
+
 // ── Studio-Kit compatible MCP JSON-RPC handler (/mcp) ─────────────────────
 const MCP_TOOLS = [
   {
@@ -230,6 +271,22 @@ const MCP_TOOLS = [
       required: ['screenId', 'text'],
     },
   },
+  {
+    name: 'render_android',
+    description: 'Render one or all fixture cases of a Match screen using the native Android Views engine (powered by apksim when installed). Returns PNG file paths and layout/i18n/clip audit issues for agent inspection.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        screenId: { type: 'string', description: 'Match screen ID (e.g. auth, explore_list, activity_detail)' },
+        caseName: { type: 'string', description: 'Fixture case name, or "*" for all cases (defaults to first case)' },
+        dark: { type: 'boolean', default: true },
+        big: { type: 'boolean', default: false },
+        locale: { type: 'string', default: 'en' },
+        width: { type: 'number', default: 390 },
+      },
+      required: ['screenId'],
+    },
+  },
 ]
 
 async function handleMcp(req, res) {
@@ -310,6 +367,41 @@ async function handleMcp(req, res) {
       } else if (name === 'add_comment') {
         const created = commentStore.add({ ...args, by: args.by || 'Agent' })
         textOut = `Added ${commentStore.describe(created)}`
+      } else if (name === 'render_android') {
+        const screenId = String(args.screenId || '').replace(/[^a-z0-9_-]/gi, '')
+        const vecPath = path.join(project.projectRoot, 'Tests', 'match-ui-vectors', `${screenId}.json`)
+        if (!fs.existsSync(vecPath)) {
+          throw new Error(`No vector file found at ${vecPath}. Run \`node match/bin/match.mjs jsx\` / vector dump first.`)
+        }
+        const raw = JSON.parse(fs.readFileSync(vecPath, 'utf8'))
+        const allCases = (raw.cases || []).filter((c) => c.screen && c.screen.v === 1)
+        const selected = args.caseName === '*'
+          ? allCases
+          : args.caseName
+            ? allCases.filter((c) => c.name === args.caseName)
+            : allCases.slice(0, 1)
+        if (!selected.length) {
+          throw new Error(`No matching cases for ${screenId} (available: ${allCases.map((c) => c.name).join(', ')})`)
+        }
+        const items = selected.map((c) => ({ name: `${screenId}_${c.name}`, screenId, screen: c.screen }))
+        const out = await runNativeRender(items, {
+          width: Number(args.width || 390),
+          dark: args.dark !== false,
+          big: args.big === true,
+          locale: String(args.locale || 'en'),
+        }, ['android'])
+        const a = out.android || {}
+        if (a.error) throw new Error(a.error)
+        const lines = [
+          `Rendered ${items.length} Android case(s) for ${screenId} in ${a.ms ?? '?'} ms (engine: ${process.env.MATCH_ANDROID_ENGINE || 'default'})`,
+          ...items.map((it, i) => {
+            const file = a.files?.[i] || ''
+            const urlPath = file ? '/api/native-out/' + path.relative(nativeOutRoot, file) : ''
+            const iss = a.issues?.[file] || []
+            return `- ${selected[i].name}: ${file}${urlPath ? ` (${urlPath})` : ''}${iss.length ? ` | issues: ${iss.join('; ')}` : ' | issues: none'}`
+          }),
+        ]
+        textOut = lines.join('\n')
       } else {
         return err(-32601, `Unknown tool: ${name}`)
       }
@@ -459,31 +551,18 @@ const server = http.createServer(async (req, res) => {
 
     // ── On-demand Native iOS / Android PNG Parity Peek ──────────────────
     if (pathname === '/api/native-render' && req.method === 'POST') {
-      const devDir = path.resolve(project.webRendererDir, '..')
-      const devEntry = path.join(devDir, 'match-dev.mjs')
-      if (!fs.existsSync(devEntry)) {
-        return sendJson(res, 501, { error: 'match-dev.mjs native render harness not found in this project' })
+      const { items, opts: renderOpts, lanes } = await readJsonBody(req)
+      const out = await runNativeRender(items, renderOpts, lanes || ['ios', 'android'])
+      for (const r of Object.values(out)) {
+        r.files = (r.files || []).map((f) => '/api/native-out/' + path.relative(nativeOutRoot, f))
       }
-      const prevCwd = process.cwd()
-      try {
-        process.chdir(project.projectRoot)
-        const mod = await import('file://' + devEntry)
-        const { items, opts: renderOpts, lanes } = await readJsonBody(req)
-        const out = await mod.render(items, renderOpts, lanes || ['ios', 'android'])
-        const outRoot = path.join(mod.work, 'out')
-        for (const r of Object.values(out)) {
-          r.files = (r.files || []).map((f) => '/api/native-out/' + path.relative(outRoot, f))
-        }
-        return sendJson(res, 200, out)
-      } finally {
-        process.chdir(prevCwd)
-      }
+      return sendJson(res, 200, out)
     }
 
     if (pathname.startsWith('/api/native-out/')) {
       const relOut = path.normalize(pathname.slice('/api/native-out/'.length)).replace(/^(\.\.([/\\]))+/, '')
-      const outFile = path.join(project.projectRoot, '.match-dev', 'out', relOut)
-      if (fs.existsSync(outFile) && fs.statSync(outFile).isFile()) {
+      const outFile = path.join(nativeOutRoot, relOut)
+      if (outFile.startsWith(nativeOutRoot) && fs.existsSync(outFile) && fs.statSync(outFile).isFile()) {
         res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
         return res.end(fs.readFileSync(outFile))
       }
@@ -542,8 +621,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: 'Match renderer file not found' })
     }
 
+    // Optional local native captures. Only expose regular PNGs from an opted-in directory.
+    if (pathname === '/api/snapshots' || pathname.startsWith('/api/snapshots/')) {
+      const dir = path.join(project.projectRoot, '.match-canvas', 'snapshots')
+      const files = fs.existsSync(dir) && fs.lstatSync(dir).isDirectory()
+        ? fs.readdirSync(dir, { withFileTypes: true }).filter(f => f.isFile() && /[.]png$/i.test(f.name)).map(f => f.name).sort()
+        : []
+      if (pathname === '/api/snapshots') return sendJson(res, 200, files)
+      const name = decodeURIComponent(pathname.slice('/api/snapshots/'.length))
+      if (!files.includes(name)) return sendJson(res, 404, {error: 'Unknown snapshot'})
+      res.writeHead(200, {'content-type':'image/png', 'cache-control':'no-store', 'x-content-type-options':'nosniff'})
+      return res.end(fs.readFileSync(path.join(dir, name)))
+    }
+
     // ── MatchCanvas static UI ───────────────────────────────────────────
-    const rel = pathname === '/' || pathname === '/states' ? 'index.html' : pathname.slice(1)
+    const rel = pathname === '/snapshots' ? 'snapshots.html' : pathname === '/' || pathname === '/states' ? 'index.html' : pathname.slice(1)
     const safeRel = path.normalize(rel).replace(/^(\.\.[/\\])+/, '')
     const filePath = path.join(uiDir, safeRel)
     if (filePath.startsWith(uiDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
