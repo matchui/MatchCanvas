@@ -23,6 +23,7 @@ const platform = opt('platform', 'ios')
 
 async function loadPlaywright() {
   const candidates = [
+    path.join(project, 'node_modules/playwright-core/index.mjs'),
     path.join(project, 'web/node_modules/playwright-core/index.mjs'),
     ...(fs.existsSync(path.join(os.homedir(), '.nvm/versions/node')) ? fs.readdirSync(path.join(os.homedir(), '.nvm/versions/node'), { withFileTypes: true }) : []).flatMap((d) =>
       d.isDirectory() ? [path.join(os.homedir(), '.nvm/versions/node', d.name, 'lib/node_modules/agent-browser/node_modules/playwright-core/index.mjs')] : []),
@@ -46,10 +47,53 @@ try {
   const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' })
   // deviceScaleFactor 2, as the fast loop's harness (and a Retina screen): the renderer's SF Symbol
   // images carry a 3x srcset, and at 1x Chrome would draw them at three times their size.
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 })
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2, hasTouch: argv.includes('--comments') })
   const pageErrors = []
   page.on('pageerror', (e) => pageErrors.push(String(e.message || e)))
-  if (argv.includes('--states')) {
+  if (argv.includes('--comments')) {
+    const { checkComments } = await import('./check-comments.mjs')
+    try {
+      await checkComments(page, `http://127.0.0.1:${port}`, opt('comments', ''))
+      if (pageErrors.length) throw Error(pageErrors.join('\n'))
+      console.log('Canvas comment check passed')
+    } finally {
+      await browser.close()
+    }
+  } else if (argv.includes('--glass')) {
+    const [screen, fixture] = opt('glass', '').split('/')
+    const out = opt('out', '')
+    for (const theme of ['light', 'dark']) {
+      const query = new URLSearchParams({ screen, case: fixture, focus: '1', platform: 'ios', theme })
+      await page.goto(`http://127.0.0.1:${port}/states?${query}`)
+      const phone = page.locator('.mc-phone-screen')
+      await phone.locator('.m-liquid-layer').first().waitFor({ timeout: 6000 })
+      await page.evaluate(() => document.fonts.ready)
+      const report = await phone.evaluate(root => {
+        const surfaces = [...root.querySelectorAll('.m-liquid')]
+        const errors = []
+        for (const el of surfaces) {
+          const layer = el.querySelector(':scope > .m-liquid-layer')
+          const filter = document.getElementById(el.dataset.glass)
+          if (!filter?.querySelector('feDisplacementMap') || !getComputedStyle(layer, '::before').backdropFilter.includes(el.dataset.glass)) errors.push('Missing refraction')
+          if (el.parentElement.closest('.m-liquid')) errors.push('Nested material')
+        }
+        return { theme: root.dataset.theme, surfaces: surfaces.length, errors }
+      })
+      console.log(report)
+      if (report.theme !== theme || report.errors.length || !report.surfaces) failed++
+      if (out) {
+        await phone.screenshot({ path: path.join(out, theme + '.png') })
+        // A uniform background cannot reveal displacement. Use a known stripe
+        // pattern behind the same controls for a second optical check.
+        await page.addStyleTag({ content: `.mc-state-body .surface.page {
+          background: repeating-linear-gradient(55deg, #1671cd 0 18px, #f7d64f 18px 36px, #ed6a50 36px 54px) !important;
+        }` })
+        await phone.screenshot({ path: path.join(out, theme + '-stripes.png') })
+      }
+    }
+    if (pageErrors.length) { console.error(pageErrors); failed++ }
+    await browser.close()
+  } else if (argv.includes('--states')) {
     const start = performance.now()
     const params = new URLSearchParams({ platform, q: opt('filter', '') })
     await page.goto(`http://127.0.0.1:${port}/states?${params}`)

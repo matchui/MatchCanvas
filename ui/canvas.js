@@ -1,3 +1,4 @@
+import { canvasGlass, glassZoom, screenBackground } from './glass.js'
 import { listStates } from './state-cases.js'
 import { renderState, settleStates, setupPaletteEditor } from './states.js'
 import { replay, findNodeById } from './replay.js'
@@ -148,6 +149,7 @@ function requestTransform() {
 }
 
 function applyTransform() {
+  glassZoom(stageEl, view.scale)
   stageEl.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`
   const spacing = Math.max(12, Math.min(44, 22 * view.scale))
   gridBgEl.style.backgroundSize = `${spacing}px ${spacing}px`
@@ -197,6 +199,7 @@ function focusArtboard(artboardId) {
 }
 
 viewportEl.addEventListener('wheel', (ev) => {
+  if (commentsCtrl.isDrawing()) { ev.preventDefault(); return }
   // Allow native scroll inside a phone viewport when in interact mode without Ctrl/Meta
   const innerScroll = ev.target.closest('.mc-screen-viewport')
   if (innerScroll && !ev.ctrlKey && !ev.metaKey && !spaceHeld && view.tool === 'interact' && view.scale >= 0.72) {
@@ -286,7 +289,7 @@ window.addEventListener('keydown', (ev) => {
     $('search').select()
     return
   }
-  if (isTyping(ev.target) || commentsCtrl.isComposing()) return
+  if (isTyping(ev.target) || commentsCtrl.isComposing() || ev.metaKey || ev.ctrlKey || ev.altKey) return
 
   if (stateMode() && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
     ev.preventDefault()
@@ -460,32 +463,20 @@ async function renderArtboardContent(inst, opts = {}) {
 
   try {
     const screen = await evaluateArtboard(inst, opts)
-    if (screen?.scheme) inst.rootEl.setAttribute('data-theme', screen.scheme)
-    else inst.rootEl.removeAttribute('data-theme')
+    const fixedScheme = ['dark', 'light'].includes(screen?.scheme)
+    inst.rootEl.dataset.theme = fixedScheme ? screen.scheme : theme
     inst.mountBody.style.padding = screen?.bleed ? '8px 0 24px' : ''
     inst.mountBody.style.overflowY = screen?.fit ? 'hidden' : ''
     inst.mountBody.classList.toggle('mc-viewport-fit', !!screen?.fit)
     inst.mountBody.classList.toggle('mc-viewport-bleed', !!screen?.bleed)
-    // Full-bleed screen backdrop: paint `screen.bg` onto the entire phone screen
-    // (under status bar, scroll viewport, floating footer, and home indicator) for 1:1 iOS parity.
-    if (screen?.bg) {
-      const raw = String(screen.bg).trim()
-      const isRadial = raw.startsWith('radial:')
-      const stops = (isRadial ? raw.slice(7) : raw).split(',').map((s) => s.trim()).filter(Boolean)
-      inst.rootEl.style.background = stops.length > 1
-        ? (isRadial ? `radial-gradient(ellipse 90% 55% at 50% 0%, ${stops.join(', ')})` : `linear-gradient(180deg, ${stops.join(', ')})`)
-        : (stops[0] || '')
-      const firstHex = (stops[0] || '').replace('#', '')
-      if (firstHex.length >= 6) {
-        const r = parseInt(firstHex.slice(0, 2), 16) / 255
-        const g = parseInt(firstHex.slice(2, 4), 16) / 255
-        const b = parseInt(firstHex.slice(4, 6), 16) / 255
-        if (0.2126 * r + 0.7152 * g + 0.0722 * b < 0.35) {
-          inst.rootEl.setAttribute('data-theme', 'dark')
-        }
+    inst.rootEl.style.background = screenBackground(screen)
+    // Legacy bundles with no scheme can describe a dark page just by its fill.
+    if (!screen.scheme && screen.bg) {
+      const hex = String(screen.bg).replace(/^radial:/, '').split(',')[0].trim().replace(/^#/, '')
+      if (/^[0-9a-f]{6,8}$/i.test(hex)) {
+        const [r, g, b] = hex.match(/../g).map(v => parseInt(v, 16) / 255)
+        if (0.2126 * r + 0.7152 * g + 0.0722 * b < 0.35) inst.rootEl.dataset.theme = 'dark'
       }
-    } else {
-      inst.rootEl.style.background = ''
     }
     inst.mountBody.style.background = ''
     if (inst.mountFoot) inst.mountFoot.classList.toggle('mc-foot-float', !!screen?.footFloat)
@@ -509,6 +500,8 @@ async function renderArtboardContent(inst, opts = {}) {
         })
       },
     })
+    inst.rootEl.classList.toggle("mc-cover", !!screen.sheet?.cv)
+    canvasGlass(inst.rootEl)
     if (isScrollRerender) {
       inst.mountBody.scrollTop = prevScrollTop
     } else if (typeof inst.scrollY === 'number' && inst.scrollY > 0) {
@@ -1656,10 +1649,11 @@ function syncInspector(inst) {
 
 // ── Tool & Status Wiring ──────────────────────────────────────────────────
 function setTool(tool) {
+  commentsCtrl.cancelDrawing()
   view.tool = tool
   if (tool !== 'interact') for (const inst of artboardInstances.values()) clearLiveTimer(inst)
   viewportEl.dataset.tool = tool
-  document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool))
+  document.querySelectorAll('button[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool))
 }
 
 function setStatus(msg, state = 'ok') {
@@ -1684,19 +1678,37 @@ const commentsCtrl = createCommentsController({
   },
   getArtboardMeta: (id) => artboardInstances.get(id),
   onFocusComment: async (c) => {
-    if (c.view?.theme && c.view.theme !== view.theme) {
-      view.theme = c.view.theme
-      $('ctrl-theme').value = view.theme
-      rerenderVisibleArtboards()
+    const saved = c.view ?? {}
+    const device = Object.keys(DEVICE_PRESETS).find(key => DEVICE_PRESETS[key].w === saved.width)
+    if (device) {
+      view.device = $('ctrl-width').value = device
+      view.width = DEVICE_PRESETS[device].w
+      view.height = DEVICE_PRESETS[device].h
     }
-    if (c.artboardId?.endsWith('::android') && view.platform !== 'both') {
-      view.platform = 'both'
-      $('ctrl-platform').value = 'both'
-      await rebuildStage()
-    } else if (c.view?.platform && view.platform !== 'both' && c.view.platform !== view.platform) {
-      view.platform = c.view.platform
-      $('ctrl-platform').value = view.platform
-      rerenderVisibleArtboards()
+    if (saved.locale && [...$('ctrl-locale').options].some(o => o.value === saved.locale)) {
+      view.locale = $('ctrl-locale').value = saved.locale
+    }
+    view.big = $('ctrl-big').checked = !!saved.big
+    const platform = saved.platform || 'ios'
+    const theme = saved.theme || 'light'
+    if (c.artboardId?.startsWith('state::')) {
+      if (stateMode()) view.theme = $('ctrl-theme').value = theme
+      await changeSection('states', { screen: c.screenId, case: c.caseName, mode: theme, lane: platform, platform, theme })
+      return
+    }
+    view.search = $('search').value = ''
+    view.platform = $('ctrl-platform').value = c.artboardId?.endsWith('::android') ? 'both' : platform
+    previousTheme = view.theme = $('ctrl-theme').value = theme
+    const [base, variant] = c.artboardId.split('::')
+    view.nativeId = null
+    view.compareId = variant === 'cmp' ? base : null
+    if (variant === 'case') view.collapsed.delete(base)
+    else if (c.caseName && !variant || variant === 'android') view.collapsed.add(base)
+    await changeSection('all')
+    const picker = artboardInstances.get(base)?.el.querySelector('.mc-ab-case')
+    if (picker && picker.value !== c.caseName && [...picker.options].some(o => o.value === c.caseName)) {
+      picker.value = c.caseName
+      picker.dispatchEvent(new Event('change'))
     }
     focusArtboard(c.artboardId)
   },
@@ -1849,7 +1861,7 @@ async function init() {
   if (params.has('screen')) view.search = $('search').value = params.get('screen')
   if (params.get('big') === '1') view.big = $('ctrl-big').checked = true
   // Wire toolbar controls
-  for (const btn of document.querySelectorAll('[data-tool]')) {
+  for (const btn of document.querySelectorAll('button[data-tool]')) {
     btn.setAttribute('aria-label', btn.textContent.trim())
     btn.onclick = () => setTool(btn.dataset.tool)
   }

@@ -36,6 +36,12 @@ node src/server.mjs --project /path/to/match-project --port 4190
 
 Open `http://127.0.0.1:4190` in a browser.
 
+### Liquid Glass in iOS previews
+
+Open a state in Chrome or Edge, or zoom the States grid to at least 50%. Canvas uses the project's Match web renderer for live refraction, highlights and shadows, including toolbar groups, tab bars and glass fragments. The glass samples the selected page background. Small thumbnails and the audit matrix skip refraction to keep scrolling responsive. Safari, Firefox and projects with an older Match renderer use CSS lighting and blur. Android keeps its native material styling.
+
+To check a fixture with glass in both appearances, run `node src/check.mjs --project /path/to/project --glass home/chat --out /tmp/glass`. Replace `home/chat` with the screen and fixture name. The check needs Chrome, playwright-core and a Match version with `packages/dev/web/liquid-glass.js`. The optional output directory receives the normal previews and a striped backdrop for inspecting distortion at the edges.
+
 ### Large text
 
 Select **Large text** or open `/?screen=profile&big=1` to re-evaluate JSX with

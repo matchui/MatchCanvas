@@ -606,6 +606,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ── Live Match Web Renderer assets (served directly from the project's Match) ──
+    // Older Match pins have CSS glass only. Keep their previews usable without
+    // loading a second copy of the current renderer's filter engine.
+    if (pathname === '/api/glass.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' })
+      return res.end(fs.existsSync(path.join(project.webRendererDir, 'liquid-glass.js'))
+        ? "export { applyLiquidGlass } from '/match/liquid-glass.js'"
+        : 'export function applyLiquidGlass() {}')
+    }
     if (pathname === '/match/match-tokens.css') {
       res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' })
       return res.end(project.readMatchRendererCss())

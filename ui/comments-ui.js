@@ -63,7 +63,13 @@ export function createCommentsController({
     renderOverlay(artboardId)
   }
 
+  function cancelDrawing() {
+    drawing?.preview?.remove()
+    drawing = null
+  }
+
   function unregisterOverlay(artboardId) {
+    if (drawing?.artboardId === artboardId) cancelDrawing()
     overlaysByArtboard.delete(artboardId)
   }
 
@@ -71,75 +77,67 @@ export function createCommentsController({
     if (overlayEl.dataset.bound) return
     overlayEl.dataset.bound = '1'
 
-    overlayEl.addEventListener('pointerdown', (ev) => {
+    const point = (ev, rect) => {
+      const clamp = n => Math.max(0, Math.min(1, n))
+      return [clamp((ev.clientX - rect.left) / rect.width), clamp((ev.clientY - rect.top) / rect.height)]
+    }
+    const owns = ev => drawing?.overlay === overlayEl && drawing.pointerId === ev.pointerId
+    const update = ev => {
+      const d = drawing
+      const [x, y] = point(ev, d.rect)
+      const [px, py] = d.points.at(-1)
+      if (Math.hypot((x - px) * d.rect.width, (y - py) * d.rect.height) < (d.tool === 'draw' ? 1.5 : 4)) return
+      const [x0, y0] = d.points[0]
+      if (d.points.length === 1) {
+        d.preview.remove()
+        d.preview = d.tool === 'draw'
+          ? svgEl('polyline', { class: 'mc-mark-ink', points: (x0 * 1000) + ',' + (y0 * 1000) })
+          : svgEl('rect', { class: 'mc-mark-box' })
+        d.svg.append(d.preview)
+      }
+      if (d.tool === 'draw') {
+        d.points.push([x, y])
+        const sample = d.svg.createSVGPoint()
+        sample.x = x * 1000
+        sample.y = y * 1000
+        d.preview.points.appendItem(sample)
+      } else {
+        d.points[1] = [x, y]
+        d.preview.setAttribute('x', Math.min(x0, x) * 1000)
+        d.preview.setAttribute('y', Math.min(y0, y) * 1000)
+        d.preview.setAttribute('width', Math.abs(x - x0) * 1000)
+        d.preview.setAttribute('height', Math.abs(y - y0) * 1000)
+      }
+    }
+    overlayEl.addEventListener('pointerdown', ev => {
       const tool = getTool()
-      if ((tool !== 'comment' && tool !== 'draw') || ev.button !== 0) return
-      if (ev.target.closest('.mc-pin')) return
+      if ((tool !== 'comment' && tool !== 'draw') || ev.button !== 0 || !ev.isPrimary || drawing || composerSubmit.disabled) return
       ev.preventDefault()
       ev.stopPropagation()
       overlayEl.setPointerCapture(ev.pointerId)
-
       const rect = canvasEl.getBoundingClientRect()
-      const x = (ev.clientX - rect.left) / rect.width
-      const y = (ev.clientY - rect.top) / rect.height
-
-      const svg = overlayEl.querySelector('.mc-comment-svg')
-      drawing = {
-        artboardId,
-        tool,
-        rect,
-        svg,
-        points: [[x, y]],
-        preview: null,
-        startClient: { x: ev.clientX, y: ev.clientY },
-      }
+      const [x, y] = point(ev, rect)
+      const preview = document.createElement('span')
+      preview.className = 'mc-pending-pin'
+      preview.style.left = (x * 100) + '%'
+      preview.style.top = (y * 100) + '%'
+      overlayEl.append(preview)
+      drawing = { artboardId, tool, rect, overlay: overlayEl, pointerId: ev.pointerId,
+        svg: overlayEl.querySelector('.mc-comment-svg'), points: [[x, y]], preview }
     })
-
-    overlayEl.addEventListener('pointermove', (ev) => {
-      if (!drawing || drawing.artboardId !== artboardId) return
+    overlayEl.addEventListener('pointermove', ev => {
+      if (!owns(ev)) return
       ev.stopPropagation()
-      const { rect, svg, points, tool } = drawing
-      const x = (ev.clientX - rect.left) / rect.width
-      const y = (ev.clientY - rect.top) / rect.height
-
-      if (tool === 'draw') {
-        const prev = points[points.length - 1]
-        if (Math.hypot((x - prev[0]) * rect.width, (y - prev[1]) * rect.height) < 3) return
-        points.push([x, y])
-        drawing.preview?.remove()
-        const poly = svgEl('polyline', {
-          class: 'mc-mark-ink',
-          points: points.map(([px, py]) => `${px * 100}% ${py * 100}%`).join(' '),
-        })
-        // SVG polyline needs numeric viewBox coordinates (0..1000)
-        poly.setAttribute('points', points.map(([px, py]) => `${(px * 1000).toFixed(1)},${(py * 1000).toFixed(1)}`).join(' '))
-        svg.appendChild(poly)
-        drawing.preview = poly
-      } else {
-        const dx = Math.abs(ev.clientX - drawing.startClient.x)
-        const dy = Math.abs(ev.clientY - drawing.startClient.y)
-        if (dx < 5 && dy < 5) return
-        points[1] = [x, y]
-        const bx = Math.min(points[0][0], x)
-        const by = Math.min(points[0][1], y)
-        const bw = Math.abs(x - points[0][0])
-        const bh = Math.abs(y - points[0][1])
-        drawing.preview?.remove()
-        const box = svgEl('rect', {
-          class: 'mc-mark-box',
-          x: (bx * 1000).toFixed(1),
-          y: (by * 1000).toFixed(1),
-          width: (bw * 1000).toFixed(1),
-          height: (bh * 1000).toFixed(1),
-        })
-        svg.appendChild(box)
-        drawing.preview = box
-      }
+      if (drawing.tool === 'draw') for (const sample of ev.getCoalescedEvents?.() || []) update(sample)
+      update(ev)
     })
-
-    overlayEl.addEventListener('pointerup', (ev) => {
-      if (!drawing || drawing.artboardId !== artboardId) return
+    for (const event of ['pointercancel', 'lostpointercapture']) {
+      overlayEl.addEventListener(event, ev => { if (owns(ev)) cancelDrawing() })
+    }
+    overlayEl.addEventListener('pointerup', ev => {
+      if (!owns(ev)) return
       ev.stopPropagation()
+      update(ev)
       const d = drawing
       drawing = null
       const meta = getArtboardMeta(artboardId)
@@ -282,19 +280,20 @@ export function createCommentsController({
 
   // ── Composer ────────────────────────────────────────────────────────────
   function openComposer(anchor, clientPos, previewEl) {
+    const draft = pendingAnchor ? composerInput.value : ''
     closeComposer(false)
     pendingAnchor = { anchor, previewEl }
     const label = anchor.fragmentId
       ? `${anchor.fragmentId}${anchor.node?.matchId ? ` · #${anchor.node.matchId}` : ''}`
       : `${anchor.screenId}${anchor.caseName ? `/${anchor.caseName}` : ''}${anchor.node?.matchId ? ` · #${anchor.node.matchId}` : ''}`
     composerTarget.textContent = label
-    composerInput.value = ''
+    composerInput.value = draft
 
-    const left = Math.max(16, Math.min(clientPos.x + 12, window.innerWidth - 330))
-    const top = Math.max(64, Math.min(clientPos.y + 12, window.innerHeight - 210))
-    composer.style.left = `${left}px`
-    composer.style.top = `${top}px`
     composer.hidden = false
+    const width = composer.offsetWidth, height = composer.offsetHeight
+    const left = clientPos.x + width + 24 < innerWidth ? clientPos.x + 12 : clientPos.x - width - 12
+    composer.style.left = Math.max(12, Math.min(left, innerWidth - width - 12)) + 'px'
+    composer.style.top = Math.max(12, Math.min(clientPos.y - 24, innerHeight - height - 12)) + 'px'
     composerInput.focus()
   }
 
@@ -306,7 +305,7 @@ export function createCommentsController({
   }
 
   async function submitComposer() {
-    if (!pendingAnchor) return
+    if (!pendingAnchor || composerSubmit.disabled) return
     const text = composerInput.value.trim()
     if (!text) return
     composerSubmit.disabled = true
@@ -329,6 +328,7 @@ export function createCommentsController({
   composerSubmit.onclick = submitComposer
   composerCancel.onclick = () => closeComposer(true)
   composerInput.addEventListener('keydown', (ev) => {
+    if (ev.isComposing) return
     if (ev.key === 'Escape') {
       ev.preventDefault()
       closeComposer(true)
@@ -345,7 +345,8 @@ export function createCommentsController({
     const { overlayEl } = entry
     const svg = overlayEl.querySelector('.mc-comment-svg')
     const pinsHost = overlayEl.querySelector('.mc-comment-pins')
-    svg.replaceChildren()
+    const preview = drawing?.preview || pendingAnchor?.previewEl
+    svg.replaceChildren(...(preview?.parentNode === svg ? [preview] : []))
     pinsHost.replaceChildren()
 
     const visible = comments.filter((c) => {
@@ -385,6 +386,8 @@ export function createCommentsController({
           activeCommentId = c.id
           renderAllOverlays()
           renderDrawer()
+          if (document.getElementById('comments-drawer').hidden) document.getElementById('btn-comments').click()
+          commentsList.querySelector('.mc-c-card.active')?.scrollIntoView({ block: 'nearest' })
           onFocusComment?.(c)
         }
         pinsHost.appendChild(pin)
@@ -545,6 +548,8 @@ export function createCommentsController({
     refresh,
     registerOverlay,
     unregisterOverlay,
+    cancelDrawing,
+    isDrawing: () => !!drawing,
     isComposing: () => !composer.hidden,
   }
 }

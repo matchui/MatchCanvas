@@ -1,3 +1,4 @@
+import { canvasGlass, screenBackground } from './glass.js'
 import * as context from '/api/state-context.js'
 import { evaluateState } from './state-cases.js'
 import { renderMatchScreen } from '/match/renderer.js'
@@ -37,6 +38,7 @@ export function renderState(inst, { view, preset, catalog, rows, hosts, rtl, onT
   inst.commands = row.commands
   const effective = ['light', 'dark'].includes(screen.scheme) ? screen.scheme : mode
   Object.assign(inst.rootEl.dataset, { theme: effective, platform, mode: view.parity ? 'parity' : 'rich' })
+  inst.rootEl.style.background = screenBackground(screen)
   inst.rootEl.dir = rtl ? 'rtl' : 'ltr'
   inst.rootEl.style.width = preset.w + 'px'
   inst.rootEl.style.height = preset.h + 'px'
@@ -46,8 +48,10 @@ export function renderState(inst, { view, preset, catalog, rows, hosts, rtl, onT
   const renders = []
   function draw(s, placement = 'page') {
     const layer = add(phone, 'surface ' + placement)
+    if (placement === 'page') layer.style.background = screenBackground(s)
     const container = add(layer, 'content mc-screen-viewport')
     const footContainer = add(layer, 'foot mc-screen-foot')
+    if (s.footFloat) footContainer.classList.add('mc-foot-float')
     renders.push(renderMatchScreen(s, { catalog, container, footContainer, platform, big: view.big,
       locale: view.locale, slotMode: inst.rootEl.dataset.mode, hidePeekDivider: true, onTap }))
     const dialog = container.querySelector('.m-dialog-scrim')
@@ -83,6 +87,8 @@ export function renderState(inst, { view, preset, catalog, rows, hosts, rtl, onT
     el.classList.add('target')
   }
   isolateGradients(phone)
+  inst.rootEl.classList.toggle("mc-cover", !!screen.sheet?.cv)
+  canvasGlass(inst.rootEl)
   return {
     runMeasures: () => renders.forEach(r => r.runMeasures()),
     warningsPromise: Promise.all(renders.map(r => r.warningsPromise)).then(results => results.flat()),

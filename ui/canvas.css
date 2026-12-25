@@ -473,6 +473,7 @@ body {
 
 .mc-artboard-canvas {
   position: relative;
+  isolation: isolate;
   width: fit-content;
 }
 
@@ -747,6 +748,8 @@ body {
 
 /* ── Studio Comment Overlay (Pins, Boxes, Freehand Ink) ────────────────── */
 
+/* Keep preview sheets, menus and dialogs below the annotation plane. */
+.mc-artboard-canvas > :not(.mc-comment-overlay) { isolation: isolate; }
 .mc-comment-overlay {
   position: absolute;
   inset: 0;
@@ -756,6 +759,23 @@ body {
 .mc-viewport[data-tool="comment"] .mc-comment-overlay,
 .mc-viewport[data-tool="draw"] .mc-comment-overlay {
   pointer-events: auto;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  cursor: crosshair;
+}
+.mc-viewport:is([data-tool="draw"], [data-tool="comment"]) .mc-pin { pointer-events: none; }
+.mc-viewport:is(.panning, .zoom-tool) .mc-comment-overlay { pointer-events: none; }
+.mc-mark-box, .mc-mark-ink { vector-effect: non-scaling-stroke; }
+.mc-pending-pin {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid white;
+  background: var(--mc-coral);
+  box-shadow: 0 1px 5px #0005;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }
 
 .mc-comment-svg {
@@ -812,7 +832,9 @@ body {
 .mc-composer {
   position: fixed;
   z-index: 120;
-  width: 310px;
+  width: min(310px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
   background: var(--mc-surface-solid);
   border: 1px solid var(--mc-border-strong);
   border-radius: 16px;
@@ -1319,7 +1341,7 @@ body {
 .mc-state-body .target { outline:3px solid var(--mc-coral); outline-offset:3px; }
 .mc-state-body .surface { position:absolute; inset:0; display:flex; flex-direction:column; background:var(--m-bg); }
 .mc-state-body .content { position:relative; min-height:0; overflow:auto; flex:1; padding:22px 16px; }
-.mc-state-body .foot:not(:empty) { position:relative; padding:10px 16px 18px; }
+.mc-state-body .foot:not(:empty):not(.mc-foot-float) { position:relative; padding:10px 16px 18px; }
 .mc-state-body .surface:not(.page) { inset:auto 0 0; max-height:88%; border-radius:24px 24px 0 0; box-shadow:0 -4px 25px #0002; }
 .mc-state-body .surface:not(.page) .content { flex:auto; padding:16px; }
 .mc-state-body .surface.top, .mc-state-body .surface.tools, .mc-state-body .surface.corner, .mc-state-body .surface.center, .mc-state-body .surface.dock { inset:24px 12px auto; border-radius:18px; box-shadow:0 4px 22px #0003; }
@@ -1355,13 +1377,96 @@ body {
 .mc-state-grid .mc-ab-title { white-space:normal; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .mc-state-grid .mc-artboard { cursor:pointer; }
 
-/* Hundreds of live backdrop filters resample the moving map on every pan.
-   Keep glass gradients and edges in the overview. Focus and audits use full glass. */
-.mc-state-overview,
+/* Full glass on focused states and zoomed-in boards. Tiny previews and the
+   audit matrix keep the baked-looking rim without sampling a moving page. */
+[data-thumbnails] .mc-state-overview,
 .mc-matrix { --m-glass-live: off; }
-.mc-state-overview .match-root[data-platform="ios"] .m-glass {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+[data-thumbnails] .mc-state-overview .match-root[data-platform="ios"] .m-glass {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* The toolbar stays over the scrolling content. Let the glass sample the
+   actual page, keeping the title legible as rows move behind it. */
+.match-root[data-platform="ios"] .m-navbar:has(.mc-platter) {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+}
+.m-navbar > :first-child:has(> .mc-platter):has(> .m-text) {
+  display: grid !important;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+}
+.m-navbar .mc-platter:first-child { justify-self: start; }
+.m-navbar .mc-platter:last-child { justify-self: end; }
+.match-root[data-platform="ios"] .m-navbar:has(.mc-platter) > :first-child > .m-text {
+  text-align: center;
+  text-shadow: 0 0 4px var(--m-bg), 0 0 8px var(--m-bg);
+}
+.match-root[data-platform="ios"] .mc-platter {
+  flex: none;
+  border: none !important;
+  gap: 0 !important;
+  min-height: 44px;
+  border-radius: 999px;
+}
+.mc-platter > button, .mc-platter > .m-menu-wrap > button {
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px !important;
+  border-radius: 999px;
+}
+.mc-platter > .m-menu-wrap > button {
+  width: auto !important;
+  height: 44px !important;
+  background: transparent;
+  box-shadow: none;
+  color: var(--m-ink);
+}
+.mc-platter > .mc-back {
+  color: var(--m-ink) !important;
+  display: inline-flex;
+}
+.mc-back::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  border-left: 2.5px solid;
+  border-bottom: 2.5px solid;
+  border-radius: 1.5px;
+  transform: translateX(3px) rotate(45deg);
+}
+.mc-back:dir(rtl)::before { transform: translateX(-3px) rotate(225deg); }
+.m-navbar .mc-platter ~ .m-text, .m-navbar .m-text:has(+ .mc-platter) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.match-root[data-platform="ios"] .m-native-tabs.m-glass:not(.m-liquid) {
+  background: color-mix(in srgb, var(--m-bg) 60%, transparent) !important;
+}
+.match-root[data-platform="ios"] .mc-screen-foot:has(.m-glass) { border-top-color: transparent; }
+
+/* The CSS fallback follows the same small-material shadow and directional
+   lighting when the browser cannot refract a live DOM backdrop. */
+.match-root[data-platform="ios"] .m-glass:not(.m-liquid,.m-glass-tint,.m-btn-glass-prominent) {
+  --mc-glass-face: rgb(255 255 255 / .45);
+  --mc-glass-key: rgb(255 255 255 / .78);
+  --mc-glass-edge: rgb(0 0 0 / .16);
+  background: var(--mc-glass-face);
+  border-color: transparent;
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
+  backdrop-filter: blur(8px) saturate(120%);
+  box-shadow: 0 8px 6px #0000000a, 0 2px 10px #00000009,
+    inset 0 1px 1px var(--mc-glass-key), inset 0 -1px 1px var(--mc-glass-key),
+    inset 0 4px 8px #0000000a, inset 1px 0 1px var(--mc-glass-edge), inset -1px 0 1px var(--mc-glass-edge);
+}
+.match-root[data-platform="ios"]:is([data-theme="dark"],[data-theme="cockpit"]) .m-glass:not(.m-liquid,.m-glass-tint,.m-btn-glass-prominent) {
+  --mc-glass-face: rgb(55 55 58 / .67);
+  --mc-glass-key: rgb(255 255 255 / .22);
+  --mc-glass-edge: rgb(0 0 0 / .24);
+  -webkit-backdrop-filter: blur(8px) saturate(130%);
+  backdrop-filter: blur(8px) saturate(130%);
 }
 
 .mc-palettes {
@@ -1378,3 +1483,10 @@ body {
 .mc-swatches label { grid-column:1; margin:0; }
 .mc-swatches input[type=text] { width:66px; font:13px monospace; color:inherit; background:#1115; padding:5px; border:1px solid #fff2; border-radius:5px; }
 @media (max-width:540px) { .mc-palettes form { flex-direction:column; } }
+
+/* Match cover sheets occupy the entire device, including the top bar. */
+.mc-phone-screen.mc-cover > .m-sheet-overlay > .m-sheet {
+  height: 100%;
+  border-radius: 0;
+}
+.mc-cover > .m-sheet-overlay .m-sheet-body { justify-content: center; }
