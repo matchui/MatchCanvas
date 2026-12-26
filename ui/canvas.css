@@ -1490,3 +1490,11 @@ body {
   border-radius: 0;
 }
 .mc-cover > .m-sheet-overlay .m-sheet-body { justify-content: center; }
+
+/* Watch apps use the system clock and have no home indicator. */
+.mc-phone-bezel[data-device="watch"] { border-radius: 50px; padding: 9px; }
+.mc-phone-bezel[data-device="watch"] .mc-phone-screen { border-radius: 41px; }
+.mc-phone-bezel[data-device="watch"] :is(.mc-status-right,.mc-home-indicator,.mc-dynamic-island) { display:none; }
+.mc-phone-bezel[data-device="watch"] .mc-statusbar {
+  justify-content:flex-end; height:24px; padding:5px 19px 0; font-size:14px;
+}

@@ -26,6 +26,8 @@ const fixtureCache = new Map()
 const artboardInstances = new Map() // artboardId -> runtime state
 
 const DEVICE_PRESETS = {
+  'watch-sm': { w: 176, h: 215, kind: 'watch', label: 'Watch 41mm' },
+  watch: { w: 205, h: 251, kind: 'watch', label: 'Watch Ultra' },
   'phone-sm': { w: 320, h: 693, kind: 'phone', label: 'Phone SE' },
   phone: { w: 390, h: 844, kind: 'phone', label: 'Phone' },
   'phone-lg': { w: 430, h: 932, kind: 'phone', label: 'Phone Max' },

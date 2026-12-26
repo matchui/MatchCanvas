@@ -19,7 +19,7 @@ export function findNodeById(node, targetId) {
 
 export function replay(bundle, inst, { preset = { w: 390, h: 844 }, emergencyNumbersRaw, onCommands, scheme, env, strict = false } = {}) {
   const session = bundle.createSession()
-  session.setConfig('viewport', JSON.stringify({ w: preset.w, h: preset.h, top: 59, bottom: 34 }))
+  session.setConfig('viewport', JSON.stringify({ w: preset.w, h: preset.h, top: preset.kind === 'watch' ? 24 : 59, bottom: preset.kind === 'watch' ? 0 : 34 }))
   const cfg = { ...(inst.config || {}) }
   if (inst.screenId === 'help' && emergencyNumbersRaw && !cfg.numbers) {
     cfg.numbers = emergencyNumbersRaw
