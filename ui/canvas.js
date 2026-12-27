@@ -1822,6 +1822,13 @@ window.__matchCanvasShot = {
     if (inst.warningsPromise) await inst.warningsPromise
     const r = inst.el.getBoundingClientRect()
     const warnings = inst.layoutWarnings || []
+    if (opts.parity) {
+      if (!inst.lastScreen || inst.rootEl.querySelector('.mc-artboard-error')) throw Error('Artboard failed to render')
+      const { pg, sheet } = inst.lastScreen
+      document.querySelector('[data-parity-target]')?.removeAttribute('data-parity-target')
+      inst.rootEl.setAttribute('data-parity-target', '')
+      return { pages: (pg || []).map(page => page.id), sheet: sheet?.id, warnings }
+    }
     return { x: r.left, y: r.top, width: r.width, height: r.height, warnings }
   },
 }

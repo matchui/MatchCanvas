@@ -1489,7 +1489,13 @@ body {
   height: 100%;
   border-radius: 0;
 }
-.mc-cover > .m-sheet-overlay .m-sheet-body { justify-content: center; }
+/* Keep the scroll origin at the safe top as in MUSheetController.
+   Bleed removes the content inset, not the camera and home safe areas. */
+.mc-phone-bezel[data-device="phone"][data-platform="ios"] .mc-cover > .m-sheet-overlay > .m-sheet {
+  border-block: solid transparent;
+  border-block-width: 59px 34px;
+}
+.mc-cover > .m-sheet-overlay .m-sheet-body { justify-content: flex-start; }
 
 /* Watch apps use the system clock and have no home indicator. */
 .mc-phone-bezel[data-device="watch"] { border-radius: 50px; padding: 9px; }
@@ -1497,4 +1503,10 @@ body {
 .mc-phone-bezel[data-device="watch"] :is(.mc-status-right,.mc-home-indicator,.mc-dynamic-island) { display:none; }
 .mc-phone-bezel[data-device="watch"] .mc-statusbar {
   justify-content:flex-end; height:24px; padding:5px 19px 0; font-size:14px;
+}
+
+/* Custom iPhone headers start after the same 59pt inset sent to useViewport.
+   The inline navigation bar already provides its own top spacing. */
+.mc-phone-bezel[data-device="phone"][data-platform="ios"] .mc-phone-screen:not(:has(.m-navbar)) > .mc-statusbar {
+  height: 59px;
 }

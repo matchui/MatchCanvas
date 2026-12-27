@@ -127,3 +127,21 @@ Reset restores project defaults. Export JSON saves a draft before reload.
 ### Native snapshot comparison
 
 Place PNGs captured by a native host in the project's `.match-canvas/snapshots/` and visit `/snapshots`. Select two captures or choose None for a single view. Actual pixels toggles full-resolution inspection. Refresh picks up new files. The local server exposes these images to anyone with access to the server, so keep the default loopback binding when reviewing private work.
+
+## Compare MatchApps fixtures with UIKit
+
+Start the Canvas server for the project after building its app. On a Mac with Xcode, Chrome and Playwright Core, run the following from MatchApps.
+
+```sh
+node ../MatchCanvas/src/parity.mjs --app form
+open build/parity/form/index.html
+```
+
+The command checks that the browser and UIKit load identical bundle bytes. It replays every fixture on both renderers at 390, 320 and 430 points, with matching phone insets. The default report includes viewport screenshots, measured labels and a JSON summary. Use `--widths 390 --only home,replay` for a focused run. Use `--out` to keep a separate report. The default server port is 4191. Override it with `--port`. Use `--match` for a framework checkout outside the sibling Match directory.
+
+- Use `expectPages` for the pushed page IDs in order and `expectSheet` for the active sheet ID or null. UIKit automatically plays fixture taps, events and time advances. A dropped tap or a destination mismatch fails verification.
+- Use `expectText` for required content and `expectVisible` for exact labels that must be in the initial viewport on both renderers. Keep below-the-fold content out of the latter. A label inside a floating overlay's bounds can still be occluded.
+- Review label counts, line wrapping, visibility changes and position differences over 12 points. Positions use the median vertical offset of shared visible labels to account for system chrome. Duplicate labels are excluded from position matching. A mean pixel difference over 10% also requests review. Add `--strict` to fail on any review flag.
+- The native side uses UIKit on Mac Catalyst. Standard sheets are also projected at phone width. Glass compositing, interactive transitions, camera slots and watchOS still need device checks. The pixel scores include system chrome.
+
+Run `node --test src/layout-parity.test.mjs` in MatchCanvas to test the comparison rules.
