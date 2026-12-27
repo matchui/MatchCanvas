@@ -1397,8 +1397,9 @@ body {
   display: grid !important;
   grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
 }
-.m-navbar .mc-platter:first-child { justify-self: start; }
-.m-navbar .mc-platter:last-child { justify-self: end; }
+/* Both plain groups and already-glassed actions occupy the outside tracks. */
+.m-navbar > :first-child:has(> .mc-platter):has(> .m-text) > :first-child { justify-self: start; }
+.m-navbar > :first-child:has(> .mc-platter):has(> .m-text) > :last-child { justify-self: end; }
 .match-root[data-platform="ios"] .m-navbar:has(.mc-platter) > :first-child > .m-text {
   text-align: center;
   text-shadow: 0 0 4px var(--m-bg), 0 0 8px var(--m-bg);

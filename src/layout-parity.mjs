@@ -4,18 +4,8 @@ export function measureCanvas(root) {
   const surface = root.querySelector('.m-sheet-overlay .m-sheet') || root
   const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT)
   const labels = []
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const parent = node.parentElement
-    if (
-      !node.textContent.trim() ||
-      parent.closest('svg,style,script,.mc-statusbar') ||
-      !parent.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-    )
-      continue
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const rect = range.getBoundingClientRect()
-    if (!rect.width || !rect.height) continue
+  function record(parent, text, rect, lines) {
+    if (!rect.width || !rect.height) return
     const inside = (a, b, lo, hi) => a >= lo - 1 && b <= hi + 1
     let visible = true
     for (let el = parent; el && el !== root.parentElement; el = el.parentElement) {
@@ -33,12 +23,50 @@ export function measureCanvas(root) {
         visible = false
     }
     labels.push({
-      text: node.textContent,
+      text,
       visible,
       x: rect.left + rect.width / 2 - frame.left,
       y: rect.top + rect.height / 2 - frame.top,
-      lines: new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size,
+      lines,
     })
+  }
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const parent = node.parentElement
+    if (
+      !node.textContent.trim() ||
+      parent.closest('svg,style,script,.mc-statusbar') ||
+      !parent.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    )
+      continue
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    record(
+      parent,
+      node.textContent,
+      range.getBoundingClientRect(),
+      new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size,
+    )
+  }
+  // UITextField exposes its placeholder as a label. Browser placeholders
+  // are pseudo-elements outside the text walker. Never collect input values.
+  for (const el of surface.querySelectorAll('input:placeholder-shown')) {
+    if (!el.placeholder || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue
+    const css = getComputedStyle(el),
+      style = getComputedStyle(el, '::placeholder'),
+      box = el.getBoundingClientRect()
+    const ctx = document.createElement('canvas').getContext('2d')
+    ctx.font = style.font || css.font
+    const start = box.left + parseFloat(css.paddingLeft) + parseFloat(css.borderLeftWidth)
+    const end = box.right - parseFloat(css.paddingRight) - parseFloat(css.borderRightWidth)
+    const w = Math.min(end - start, ctx.measureText(el.placeholder).width),
+      h = parseFloat(css.fontSize)
+    const x =
+      css.textAlign === 'center'
+        ? (start + end - w) / 2
+        : css.direction === 'rtl' || css.textAlign === 'right'
+          ? end - w
+          : start
+    record(el, el.placeholder, new DOMRect(x, box.top + (box.height - h) / 2, w, h), 1)
   }
   return { labels, width: frame.width, height: frame.height }
 }
