@@ -103,9 +103,11 @@ Match Canvas reads `<project>/match.config.json` (screens, bundles, fixtures, i1
 ## Comments & Agent MCP Endpoint
 
 - Review pins and freehand annotations are persisted append-only to `<project>/.match-canvas/comments.jsonl`.
+- Each comment gets a picture as it is written: the screen in the reviewer's view, with their drawing and text. It is saved in `<project>/.match-canvas/pictures/<id>.png` and served at `GET /api/comments/<id>/picture`. It needs Chrome and `playwright-core`, found as `src/check.mjs` finds them. Older comments get theirs when first read, saved as `<id>.later.png` if the design has changed since. The picture replays the fixture, so taps made by hand before commenting are not in it.
 - An MCP JSON-RPC endpoint is served at `POST /mcp` exposing:
   - `list_screens` — list all screens, cases, parts, and named fragments
-  - `list_comments` / `wait_for_comments` — read or long-poll pinned review comments
+  - `list_comments` / `wait_for_comments` — read or long-poll pinned review comments, each with its picture
+  - `comment_picture` — one comment's picture again
   - `claim_comments` / `reply_comment` / `resolve_comment` / `add_comment` — collaborate on review threads
 
 ## Headless / CLI Companion (`match-dev`)

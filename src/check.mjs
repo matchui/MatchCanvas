@@ -8,29 +8,16 @@
 //
 //   node src/check.mjs [--project ../onlyTrails] [--platform ios|android] [--matrix de,th|off] [--json]
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
 import net from 'node:net'
-import os from 'node:os'
 import path from 'node:path'
-import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { launchChrome } from './browser.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const argv = process.argv.slice(2)
 const opt = (k, d) => { const i = argv.indexOf('--' + k); return i >= 0 ? argv[i + 1] : d }
 const project = path.resolve(opt('project', process.env.MATCH_PROJECT || path.join(here, '../../onlyTrails')))
 const platform = opt('platform', 'ios')
-
-async function loadPlaywright() {
-  const candidates = [
-    path.join(project, 'node_modules/playwright-core/index.mjs'),
-    path.join(project, 'web/node_modules/playwright-core/index.mjs'),
-    ...(fs.existsSync(path.join(os.homedir(), '.nvm/versions/node')) ? fs.readdirSync(path.join(os.homedir(), '.nvm/versions/node'), { withFileTypes: true }) : []).flatMap((d) =>
-      d.isDirectory() ? [path.join(os.homedir(), '.nvm/versions/node', d.name, 'lib/node_modules/agent-browser/node_modules/playwright-core/index.mjs')] : []),
-  ]
-  for (const c of candidates) if (fs.existsSync(c)) return import('file://' + c)
-  return createRequire(import.meta.url)('playwright-core')
-}
 
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, () => { const p = s.address().port; s.close(() => res(p)) }) })
 
@@ -42,9 +29,7 @@ await new Promise((res, rej) => {
 })
 let failed = 0
 try {
-  const { chromium } = await loadPlaywright()
-  const executablePath = process.env.MATCH_DEV_CHROME || process.env.CHROME_PATH
-  const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' })
+  const browser = await launchChrome(project)
   // deviceScaleFactor 2, as the fast loop's harness (and a Retina screen): the renderer's SF Symbol
   // images carry a 3x srcset, and at 1x Chrome would draw them at three times their size.
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2, hasTouch: argv.includes('--comments') })

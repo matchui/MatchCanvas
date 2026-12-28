@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { loadProject } from './project.mjs'
 import { createCommentStore } from './comments.mjs'
+import { createPictures } from './pictures.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const appRoot = path.resolve(here, '..')
@@ -43,6 +44,36 @@ const MIME = {
 const opts = parseArgs(process.argv.slice(2))
 const project = loadProject(opts.project)
 const commentStore = createCommentStore(path.join(project.projectRoot, '.match-canvas'))
+const pictures = createPictures({
+  dir: path.join(project.projectRoot, '.match-canvas', 'pictures'),
+  project: project.projectRoot,
+  url: `http://${opts.host === '0.0.0.0' || opts.host === '::' ? '127.0.0.1' : opts.host}:${opts.port}`,
+  currentVersion: (screenId) => project.buildWorkspaceIndex().screens.find((s) => s.id === screenId)?.sha256 ?? null,
+})
+
+/** Comments as MCP content: each one's text and file path, then its picture (the newest 8 at most). */
+async function commentContent(items, withPictures) {
+  if (!withPictures) return items.map((c) => ({ type: 'text', text: commentStore.describe(c) }))
+  const shown = new Set(items.slice(-8).map((c) => c.id))
+  const parts = await Promise.all(items.map(async (c) => {
+    const text = commentStore.describe(c)
+    if (!shown.has(c.id)) return [{ type: 'text', text: `${text}\n  picture: call comment_picture with id ${c.id}` }]
+    return [{ type: 'text', text }, ...await pictureContent(c)]
+  }))
+  return parts.flat()
+}
+
+async function pictureContent(c) {
+  try {
+    const { file, later } = await pictures.get(c)
+    return [
+      { type: 'text', text: `  picture: ${file}${later ? ' (taken after the design changed; the mark is where the reviewer drew it)' : ''}` },
+      { type: 'image', mimeType: 'image/png', data: fs.readFileSync(file).toString('base64') },
+    ]
+  } catch (e) {
+    return [{ type: 'text', text: `  picture unavailable: ${String(e.message || e).split('\n')[0]}` }]
+  }
+}
 
 let handleSFSymbolRequest = null
 const sfModuleCandidates = [
@@ -194,24 +225,31 @@ const MCP_TOOLS = [
   },
   {
     name: 'list_comments',
-    description: 'List review comments pinned on Match Canvas artboards (with exact screenId, caseName, view settings, node id/source, and coordinates).',
+    description: 'List review comments pinned on Match Canvas artboards (with exact screenId, caseName, view settings, node id/source, and coordinates). Each comes with a picture of the screen showing the reviewer\'s drawing and comment.',
     inputSchema: {
       type: 'object',
       properties: {
         status: { type: 'string', enum: ['open', 'resolved', 'all'], default: 'open' },
         screenId: { type: 'string' },
         since: { type: 'number' },
+        pictures: { type: 'boolean', default: true, description: 'Include the picture of each comment' },
       },
     },
   },
   {
+    name: 'comment_picture',
+    description: 'One comment\'s picture: its screen as the reviewer saw it, with their drawing and comment.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  },
+  {
     name: 'wait_for_comments',
-    description: 'Long-poll until new or updated review comments arrive after the given cursor.',
+    description: 'Long-poll until new or updated review comments arrive after the given cursor. Each comes with its picture.',
     inputSchema: {
       type: 'object',
       properties: {
         since: { type: 'number', description: 'Cursor sequence number from previous call' },
         timeoutMs: { type: 'number', default: 25000 },
+        pictures: { type: 'boolean', default: true },
         agentId: { type: 'string', default: 'default-agent' },
       },
     },
@@ -319,6 +357,7 @@ async function handleMcp(req, res) {
     const args = params.arguments || {}
     try {
       let textOut = ''
+      let content = null
       if (name === 'list_screens') {
         const idx = project.buildWorkspaceIndex()
         const lines = [
@@ -338,18 +377,22 @@ async function handleMcp(req, res) {
           since: typeof args.since === 'number' ? args.since : undefined,
         })
         const cursor = commentStore.headSeq()
-        textOut = items.length
-          ? `Cursor: ${cursor}\n` + items.map((c) => commentStore.describe(c)).join('\n')
-          : `Cursor: ${cursor}\nNo matching comments.`
+        content = items.length
+          ? [{ type: 'text', text: `Cursor: ${cursor}` }, ...await commentContent(items, args.pictures !== false)]
+          : [{ type: 'text', text: `Cursor: ${cursor}\nNo matching comments.` }]
+      } else if (name === 'comment_picture') {
+        const c = commentStore.list().find((x) => x.id === args.id)
+        if (!c) throw new Error(`Comment "${args.id}" not found`)
+        content = [{ type: 'text', text: commentStore.describe(c) }, ...await pictureContent(c)]
       } else if (name === 'wait_for_comments') {
         const agentId = args.agentId || 'default-agent'
         const since = typeof args.since === 'number' ? args.since : commentStore.getCursor(agentId)
         const waited = await commentStore.waitForChanges(since, args.timeoutMs)
         const items = commentStore.list({ since })
         commentStore.advanceCursor(agentId, waited.cursor)
-        textOut = items.length
-          ? `Cursor: ${waited.cursor}\n` + items.map((c) => commentStore.describe(c)).join('\n')
-          : `Cursor: ${waited.cursor}\nTimed out with no new comments.`
+        content = items.length
+          ? [{ type: 'text', text: `Cursor: ${waited.cursor}` }, ...await commentContent(items, args.pictures !== false)]
+          : [{ type: 'text', text: `Cursor: ${waited.cursor}\nTimed out with no new comments.` }]
       } else if (name === 'claim_comments') {
         const claimed = commentStore.claim(args.ids || [], { by: args.by || 'agent' })
         textOut = JSON.stringify(claimed)
@@ -405,7 +448,7 @@ async function handleMcp(req, res) {
       } else {
         return err(-32601, `Unknown tool: ${name}`)
       }
-      return ok({ content: [{ type: 'text', text: textOut }] })
+      return ok({ content: content || [{ type: 'text', text: textOut }] })
     } catch (e) {
       return ok({ isError: true, content: [{ type: 'text', text: String(e.message || e) }] })
     }
@@ -582,14 +625,25 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/comments' && req.method === 'POST') {
       const body = await readJsonBody(req)
       const created = commentStore.add(body)
+      // Now, while the design is still the one the reviewer commented on.
+      pictures.get(created).catch((e) => console.warn(`Comment picture failed: ${String(e.message || e).split('\n')[0]}`))
       return sendJson(res, 201, created)
     }
 
-    const commentAction = pathname.match(/^\/api\/comments\/([a-zA-Z0-9_-]+)(?:\/(reply|resolve|reopen))?$/)
+    const commentAction = pathname.match(/^\/api\/comments\/([a-zA-Z0-9_-]+)(?:\/(reply|resolve|reopen|picture))?$/)
     if (commentAction) {
       const [, cid, action] = commentAction
       if (req.method === 'DELETE' && !action) {
-        return sendJson(res, 200, commentStore.remove(cid))
+        const removed = commentStore.remove(cid)
+        await pictures.remove(cid)
+        return sendJson(res, 200, removed)
+      }
+      if (req.method === 'GET' && action === 'picture') {
+        const c = commentStore.list().find((x) => x.id === cid)
+        if (!c) return sendJson(res, 404, { error: 'Comment not found' })
+        const { file } = await pictures.get(c)
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
+        return res.end(fs.readFileSync(file))
       }
       if (req.method === 'POST' && action === 'reply') {
         const body = await readJsonBody(req)
